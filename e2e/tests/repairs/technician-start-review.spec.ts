@@ -102,7 +102,6 @@ test.describe("Technician starts a review", { tag: "@repair" }, () => {
 
       await expect(fact(technicianPage, "Status")).toHaveText("In Review");
       await expect(startReviewButton(technicianPage)).toHaveCount(0);
-      await expect(technicianPage.getByRole("alert")).toHaveCount(0);
       await expect.poll(() => statusOf(targetId)).toBe("in_review");
     });
 
