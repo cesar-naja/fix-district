@@ -9,6 +9,7 @@ const nextConfig: NextConfig = {
   /* config options here */
   experimental: {
     agentFeedback: true,
+    agentUpgrade: "security",
     // Enables forbidden() so signed-in users with the wrong role get a 403.
     authInterrupts: true,
   },
