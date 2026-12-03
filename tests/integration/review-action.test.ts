@@ -146,7 +146,12 @@ describe("startReview (server action)", () => {
 
   it("returns an error for missing, malformed, or unknown request IDs", async () => {
     signInAs("tech_1", "technician");
-    for (const fields of [{}, { repairId: "../x" }, { repairId: "0".repeat(40) }]) {
+    const invalidFields: Record<string, string>[] = [
+      {},
+      { repairId: "../x" },
+      { repairId: "0".repeat(40) },
+    ];
+    for (const fields of invalidFields) {
       const state = await startReview(INITIAL_REVIEW_STATE, form(fields));
       expect(state.status).toBe("error");
     }
