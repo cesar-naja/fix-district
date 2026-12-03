@@ -152,30 +152,35 @@ Claude's final message is collected by a copy of
 edit anything in the workspace and the check that refuses generated `.github/`
 changes only runs afterwards.
 
-The run then proceeds in three jobs, none of which executes generated code in
+The run then proceeds in four jobs, none of which executes generated code in
 the job that publishes or reports:
 
 1. `draft-pr` applies the patch without executing it or installing its
    dependencies, pushes the feature branch, and opens a **draft** PR. Generated
    changes to `.github/`, `AGENTS.md`, `.env*`, or `.gitmodules` are refused
    before this point.
-2. `playwright` waits for your approval on `generated-code-tests`, then applies
+2. `baseline` checks out the commit published to the draft PR and runs lint,
+   type checks, the application tests with the local Firestore emulator, and
+   the E2E framework unit tests. It calls `baseline.yml`, which also runs these
+   checks automatically on pull requests. Both paths run without Clerk secrets.
+3. If the baseline passes, `playwright` waits for your approval on
+   `generated-code-tests`, then applies
    the same patch in a fresh job and runs the existing full Playwright Chromium
    suite, production build, the same patched Temurin 21 build as
    `playwright.yml` for the Firestore emulator, and the dedicated Clerk test
    application.
-3. `test-report` posts the Playwright status and counts (passed, failed, flaky,
+4. `test-report` posts the Playwright status and counts (passed, failed, flaky,
    skipped) as a comment on the draft PR.
 
-The PR body therefore states that the suite has not run yet and links the run
-awaiting your approval; the result arrives as a comment. HTML/JSON reports and
+The PR body links the run so you can see the automatic baseline results and
+approve the browser suite once the baseline clears. HTML/JSON reports and
 the proposal are private repository artifacts retained for three days; reports
 may contain screenshots or authentication details. Missing reports are called
 out explicitly. Failed tests or a failed Claude Code step leave a failed run and
 a draft PR for inspection when a patch exists. Setup failures appear in the
 workflow logs; a Jira read failure or empty patch creates no PR. Declining the
-environment approval, or letting it expire, leaves the draft PR in place with no
-test comment and nothing executed. Reruns create a fresh branch and draft PR
+environment approval, or letting it expire, leaves the draft PR in place with
+the baseline result in the workflow logs. Reruns create a fresh branch and draft PR
 rather than overwriting work.
 
 GitHub's built-in token does not trigger the separate PR/push workflows; the

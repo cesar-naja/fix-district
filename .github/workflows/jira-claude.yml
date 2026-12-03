@@ -109,6 +109,7 @@ jobs:
       pull-requests: write
     outputs:
       pr: ${{ steps.publish.outputs.pr }}
+      head_sha: ${{ steps.publish.outputs.head_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,11 +142,19 @@ jobs:
           git push origin "HEAD:refs/heads/$FEATURE_BRANCH"
           pr="$(gh pr create --draft --base "$BASE_BRANCH" --head "$FEATURE_BRANCH" --title "$ISSUE_KEY: Claude Code implementation" --body-file "$RUNNER_TEMP/pr-body.md")"
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "$pr" >> "$GITHUB_STEP_SUMMARY"
 
+  baseline:
+    name: Baseline checks without test secrets
+    needs: draft-pr
+    uses: ./.github/workflows/baseline.yml
+    with:
+      head_sha: ${{ needs.draft-pr.outputs.head_sha }}
+
   playwright:
-    needs: [implement, draft-pr]
-    if: ${{ !cancelled() && needs.draft-pr.result == 'success' }}
+    needs: [implement, baseline]
+    if: ${{ !cancelled() && needs.baseline.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Generated code reaches the Clerk test application only after a required
