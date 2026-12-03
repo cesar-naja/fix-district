@@ -148,27 +148,9 @@ jobs:
   baseline:
     name: Baseline checks without test secrets
     needs: draft-pr
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.draft-pr.outputs.head_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21.0.13.1+2'
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck:all
-      - name: Run application tests with the Firestore emulator
-        run: npm test
-      - name: Run E2E framework unit tests
-        run: npm run test:e2e:unit
+    uses: ./.github/workflows/baseline.yml
+    with:
+      head_sha: ${{ needs.draft-pr.outputs.head_sha }}
 
   playwright:
     needs: [implement, baseline]

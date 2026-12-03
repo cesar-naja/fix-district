@@ -161,7 +161,8 @@ the job that publishes or reports:
    before this point.
 2. `baseline` checks out the commit published to the draft PR and runs lint,
    type checks, the application tests with the local Firestore emulator, and
-   the E2E framework unit tests. It runs automatically without Clerk secrets.
+   the E2E framework unit tests. It calls `baseline.yml`, which also runs these
+   checks automatically on pull requests. Both paths run without Clerk secrets.
 3. If the baseline passes, `playwright` waits for your approval on
    `generated-code-tests`, then applies
    the same patch in a fresh job and runs the existing full Playwright Chromium
