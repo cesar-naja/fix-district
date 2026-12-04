@@ -1,4 +1,4 @@
-name: Clerk isolation smoke
+name: Clerk isolation regression
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  smoke:
+  test:
     # This experiment provisions an unclaimed app on each run. Limit it to the
     # isolation PR while we check whether provisioning works reliably in CI.
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/clerk-test-isolation'
@@ -73,11 +73,11 @@ jobs:
           ].join("\n"));
           console.log("Temporary Clerk development credentials are ready.");
           NODE
-      - name: Run the FD-1 customer access test
+      - name: Run the full Playwright suite with temporary Clerk credentials
         shell: bash
         env:
           E2E_SERVER_MODE: build
           E2E_TRACE: 'off'
         run: |
-          npm run test:run -w @fix-district/e2e -- --reporter=list tests/repairs/customer-no-technician-access.spec.ts 2>&1 \
+          npm run test:run -w @fix-district/e2e -- --reporter=list 2>&1 \
             | sed -u -E 's/([?&]__clerk_db_jwt=)[^&[:space:])]+/\1[redacted]/g'
