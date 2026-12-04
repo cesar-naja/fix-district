@@ -1,0 +1,83 @@
+name: Clerk isolation smoke
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    # This experiment provisions an unclaimed app on each run. Limit it to the
+    # isolation PR while we check whether provisioning works reliably in CI.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/clerk-test-isolation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+      - run: npm ci
+      - name: Install Playwright Chromium
+        timeout-minutes: 5
+        run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
+      - name: Provision temporary Clerk credentials
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/clerk-smoke.XXXXXXXX")"
+          cd "$scratch"
+          # The CLI can print claim details. Keep its output on the disposable runner.
+          if ! npx -y clerk@4.5.0 init --starter --framework next --pm npm --accountless --no-skills \
+              </dev/null >"$scratch/clerk-init.log" 2>&1; then
+            echo "::error::Clerk CLI could not provision a temporary development app."
+            exit 1
+          fi
+
+          mapfile -d '' env_files < <(find . -maxdepth 2 -name .env.local -type f -print0)
+          if [ "${#env_files[@]}" -ne 1 ]; then
+            echo "::error::Expected one temporary Clerk .env.local from the starter."
+            exit 1
+          fi
+          node --input-type=module - "${env_files[0]}" <<'NODE'
+          import { appendFileSync, readFileSync } from "node:fs";
+          import { parseEnv } from "node:util";
+
+          const {
+            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: publishableKey = "",
+            CLERK_SECRET_KEY: secretKey = "",
+          } = parseEnv(readFileSync(process.argv[2], "utf8"));
+          if (!/^pk_test_[A-Za-z0-9+/_=-]+$/.test(publishableKey) ||
+              !/^sk_test_[A-Za-z0-9+/_=-]+$/.test(secretKey)) {
+            throw new Error("The starter did not produce Clerk development keys.");
+          }
+          const frontend = Buffer.from(publishableKey.slice(8), "base64").toString("utf8");
+          if (!/^[a-z0-9-]+\.clerk\.accounts\.dev\$$/.test(frontend)) {
+            throw new Error("The temporary Clerk Frontend API hostname is invalid.");
+          }
+          console.log("::add-mask::" + publishableKey);
+          console.log("::add-mask::" + secretKey);
+          appendFileSync(process.env.GITHUB_ENV, [
+            "E2E_CLERK_PUBLISHABLE_KEY=" + publishableKey,
+            "E2E_CLERK_SECRET_KEY=" + secretKey,
+            "E2E_CLERK_FRONTEND_API=" + frontend.slice(0, -1),
+            "",
+          ].join("\n"));
+          console.log("Temporary Clerk development credentials are ready.");
+          NODE
+      - name: Run the FD-1 customer access test
+        shell: bash
+        env:
+          E2E_SERVER_MODE: build
+          E2E_TRACE: 'off'
+        run: |
+          npm run test:run -w @fix-district/e2e -- --reporter=list tests/repairs/customer-no-technician-access.spec.ts 2>&1 \
+            | sed -u -E 's/([?&]__clerk_db_jwt=)[^&[:space:])]+/\1[redacted]/g'
