@@ -112,7 +112,7 @@ function report() {
   const message = path.join(temp, 'proposal/claude.md');
   let implementation = '';
   try { implementation = readFileSync(message, 'utf8').trim(); } catch { /* Claude may have failed before writing notes. */ }
-  const body = `Implements [${issueKey(story.key)}](${story.url}).\n\nClaude Code step: ${process.env.CLAUDE_OUTCOME}.\n\n[Baseline checks](${runUrl()}) start automatically without the Clerk test secrets. If they pass, a required reviewer can approve the \`generated-code-tests\` environment to run the full browser suite. The Playwright result arrives as a comment here.\n\nDraft for human review. No automatic merge, deployment, or Jira status change.\n\n### Claude Code implementation notes\n\n${implementation.slice(0, 40000) || 'Claude Code did not produce a final message.'}\n`;
+  const body = `Implements [${issueKey(story.key)}](${story.url}).\n\nClaude Code step: ${process.env.CLAUDE_OUTCOME}.\n\n[Baseline checks](${runUrl()}) start automatically. If they pass, the full Playwright suite runs against this draft commit with temporary Clerk credentials. The Playwright result arrives as a comment here.\n\nDraft for human review. No automatic merge, deployment, or Jira status change.\n\n### Claude Code implementation notes\n\n${implementation.slice(0, 40000) || 'Claude Code did not produce a final message.'}\n`;
   writeFileSync(path.join(temp, 'pr-body.md'), body);
 }
 

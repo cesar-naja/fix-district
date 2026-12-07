@@ -1,0 +1,107 @@
+name: Clerk isolation regression
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      head_sha:
+        description: Commit published to the Jira draft PR
+        required: true
+        type: string
+    outputs:
+      outcome:
+        description: Outcome of the Playwright test step
+        value: ${{ jobs.test.outputs.outcome }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Keep the direct PR trigger limited to PR #7's branch for rollout checks.
+    if: inputs.head_sha || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/clerk-test-isolation')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      outcome: ${{ steps.tests.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+      - run: npm ci
+      - name: Install Playwright Chromium
+        timeout-minutes: 5
+        run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
+      - name: Provision temporary Clerk credentials
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          scratch="$(mktemp -d "$RUNNER_TEMP/clerk-regression.XXXXXXXX")"
+          cd "$scratch"
+          # The CLI can print claim details. Keep its output on the disposable runner.
+          if ! npx -y clerk@4.5.0 init --starter --framework next --pm npm --accountless --no-skills \
+              </dev/null >"$scratch/clerk-init.log" 2>&1; then
+            echo "::error::Clerk CLI could not provision a temporary development app."
+            exit 1
+          fi
+
+          mapfile -d '' env_files < <(find . -maxdepth 2 -name .env.local -type f -print0)
+          if [ "${#env_files[@]}" -ne 1 ]; then
+            echo "::error::Expected one temporary Clerk .env.local from the starter."
+            exit 1
+          fi
+          node --input-type=module - "${env_files[0]}" <<'NODE'
+          import { appendFileSync, readFileSync } from "node:fs";
+          import { parseEnv } from "node:util";
+
+          const {
+            NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: publishableKey = "",
+            CLERK_SECRET_KEY: secretKey = "",
+          } = parseEnv(readFileSync(process.argv[2], "utf8"));
+          if (!/^pk_test_[A-Za-z0-9+/_=-]+$/.test(publishableKey) ||
+              !/^sk_test_[A-Za-z0-9+/_=-]+$/.test(secretKey)) {
+            throw new Error("The starter did not produce Clerk development keys.");
+          }
+          const frontend = Buffer.from(publishableKey.slice(8), "base64").toString("utf8");
+          if (!/^[a-z0-9-]+\.clerk\.accounts\.dev\$$/.test(frontend)) {
+            throw new Error("The temporary Clerk Frontend API hostname is invalid.");
+          }
+          console.log("::add-mask::" + publishableKey);
+          console.log("::add-mask::" + secretKey);
+          appendFileSync(process.env.GITHUB_ENV, [
+            "E2E_CLERK_PUBLISHABLE_KEY=" + publishableKey,
+            "E2E_CLERK_SECRET_KEY=" + secretKey,
+            "E2E_CLERK_FRONTEND_API=" + frontend.slice(0, -1),
+            "",
+          ].join("\n"));
+          console.log("Temporary Clerk development credentials are ready.");
+          NODE
+      - name: Run the full Playwright suite with temporary Clerk credentials
+        id: tests
+        shell: bash
+        env:
+          E2E_SERVER_MODE: build
+          E2E_TRACE: 'off'
+          PLAYWRIGHT_HTML_OUTPUT_DIR: ${{ runner.temp }}/results/html
+          PLAYWRIGHT_HTML_OPEN: never
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/results/playwright-results.json
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          npm run test:run -w @fix-district/e2e -- --reporter=list,html,json 2>&1 \
+            | sed -u -E 's/([?&]__clerk_db_jwt=)[^&[:space:])]+/\1[redacted]/g'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        with:
+          name: jira-playwright-results
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: warn
+          retention-days: 3
