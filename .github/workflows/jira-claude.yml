@@ -153,58 +153,11 @@ jobs:
       head_sha: ${{ needs.draft-pr.outputs.head_sha }}
 
   playwright:
-    needs: [implement, baseline]
-    if: ${{ !cancelled() && needs.baseline.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # Generated code reaches the Clerk test application only after a required
-    # reviewer approves this environment, which is why the draft PR is opened
-    # first. The Clerk secrets live on this environment, not on the repository.
-    environment: generated-code-tests
-    outputs:
-      outcome: ${{ steps.tests.outcome }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.implement.outputs.base_sha }}
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: claude-proposal
-          path: ${{ runner.temp }}/proposal
-      - name: Apply proposed changes
-        run: |
-          git apply --index "$RUNNER_TEMP/proposal/changes.patch"
-          mkdir -p "$RUNNER_TEMP/results"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-      # Patched Temurin build for CVE-2026-114938 (Java4Shell), as in playwright.yml.
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21.0.13.1+2'
-      - run: npm ci
-      - run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
-      - name: Run existing Playwright suite
-        id: tests
-        run: npm run test -w @fix-district/e2e -- --reporter=list,html,json
-        env:
-          E2E_SERVER_MODE: build
-          E2E_TRACE: 'off'
-          E2E_CLERK_PUBLISHABLE_KEY: ${{ secrets.E2E_CLERK_PUBLISHABLE_KEY }}
-          E2E_CLERK_SECRET_KEY: ${{ secrets.E2E_CLERK_SECRET_KEY }}
-          E2E_CLERK_FRONTEND_API: ${{ secrets.E2E_CLERK_FRONTEND_API }}
-          PLAYWRIGHT_HTML_OUTPUT_DIR: ${{ runner.temp }}/results/html
-          PLAYWRIGHT_HTML_OPEN: never
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/results/playwright-results.json
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: jira-playwright-results
-          path: ${{ runner.temp }}/results/
-          if-no-files-found: warn
-          retention-days: 3
+    name: Full Playwright regression
+    needs: [draft-pr, baseline]
+    uses: ./.github/workflows/clerk-isolation-regression.yml
+    with:
+      head_sha: ${{ needs.draft-pr.outputs.head_sha }}
 
   test-report:
     needs: [draft-pr, playwright]

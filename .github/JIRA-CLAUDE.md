@@ -55,20 +55,20 @@ the actions and requested token permissions. No personal GitHub token is needed.
 
 ## Clerk test keys and the approval gate
 
-Generated code only runs after you have seen it. The draft PR opens first, and
-the Playwright job then waits on a protected environment that holds the Clerk
-test credentials, so an unreviewed patch cannot reach the Clerk test application
-at all. `playwright.yml` applies the same gate, so neither workflow can run
-unreviewed code against the test keys.
+After the draft PR opens and baseline checks pass, the Jira workflow runs
+Playwright automatically with a fresh, accountless Clerk development app.
+The job uses the exact commit published to the draft and has read-only repository
+permissions. It receives no shared Clerk credentials.
 
 Required reviewers apply to every run that reaches an environment, and a single
-environment cannot require approval for some refs only. Both workflows therefore
-choose between two environments that hold the same three Clerk values:
+environment cannot require approval for some refs only. The separate Regression
+workflow (`playwright.yml`) chooses between two environments that hold the same
+three Clerk values:
 
 | Environment | Required reviewer | Used by |
 | --- | --- | --- |
 | `e2e-tests` | none | `playwright.yml` for the schedule, pushes, and manual runs on `main` |
-| `generated-code-tests` | you | `playwright.yml` for same-repo pull requests and manual runs on a feature branch; `jira-claude.yml` always |
+| `generated-code-tests` | you | `playwright.yml` for same-repo pull requests and manual runs on a feature branch |
 
 `playwright.yml` picks `e2e-tests` only when the event is not a pull request and
 the ref is the default branch; everything else routes to `generated-code-tests`.
@@ -90,8 +90,8 @@ development test application's values described in
 of the same name inside the job, so no workflow line changes when you move them.
 
 On `generated-code-tests` only, add yourself under **Required reviewers** and
-leave **Prevent self-review** off, so you can approve the `FD-1` run you
-dispatched yourself. Add no reviewers to `e2e-tests`; it exists to hold the keys
+leave **Prevent self-review** off if you need to approve runs you start
+yourself. Add no reviewers to `e2e-tests`; it exists to hold the keys
 for unattended runs.
 
 ### Restrict `e2e-tests` to `main`
@@ -104,23 +104,15 @@ the dropdown from **All branches** to **Selected branches and tags**, choose
 the rule. Leave the rule list at that one entry. A run that reaches `e2e-tests`
 from any other ref then fails instead of reading the keys.
 
-Leave `generated-code-tests` on **All branches**. The policy is checked against
-the ref the workflow runs on rather than the code under test, and all three of
-its callers would fail a branch pattern: `jira-claude.yml` always runs on the
-default branch even though it tests a generated patch, `pull_request` runs report
-a `refs/pull/N/merge` ref that no branch pattern matches, and feature-branch
-dispatches use arbitrary names. Its required reviewer is the control there, not
-the ref.
+Leave `generated-code-tests` on **All branches** so same-repo pull requests
+and feature-branch dispatches can reach the required-reviewer gate.
 
 ### Then remove the repository-level copies
 
-Once both workflows are on this branch's versions and you have confirmed one run
-of each, delete `E2E_CLERK_PUBLISHABLE_KEY`, `E2E_CLERK_SECRET_KEY`, and
-`E2E_CLERK_FRONTEND_API` from **Settings → Secrets and variables → Actions**.
-They are the repository-level copies, and `playwright.yml` and `jira-claude.yml`
-are the only workflows that read them, so nothing else breaks. Until both
-workflows are updated, deleting them early leaves the un-updated workflow with
-empty Clerk keys and a failing suite.
+If repository-level copies still exist, remove them from **Settings → Secrets
+and variables → Actions** once you have verified that `playwright.yml` works
+with the environment copies. Keep the three environment secrets for the
+separate Regression workflow.
 
 If an environment does not exist when a run reaches the job, GitHub creates it
 implicitly with no protection rules and no secrets, so the job starts without
@@ -163,30 +155,27 @@ the job that publishes or reports:
    type checks, the application tests with the local Firestore emulator, and
    the E2E framework unit tests. It calls `baseline.yml`, which also runs these
    checks automatically on pull requests. Both paths run without Clerk secrets.
-3. If the baseline passes, `playwright` waits for your approval on
-   `generated-code-tests`, then applies
-   the same patch in a fresh job and runs the existing full Playwright Chromium
-   suite, production build, the same patched Temurin 21 build as
-   `playwright.yml` for the Firestore emulator, and the dedicated Clerk test
-   application.
+3. If the baseline passes, `playwright` calls `clerk-isolation-regression.yml`
+   with the draft PR commit SHA. The reusable workflow provisions a fresh Clerk
+   development app and runs the full Chromium suite against a production build
+   with the Firestore emulator. No approval is needed for this job.
 4. `test-report` posts the Playwright status and counts (passed, failed, flaky,
    skipped) as a comment on the draft PR.
 
-The PR body links the run so you can see the automatic baseline results and
-approve the browser suite once the baseline clears. HTML/JSON reports and
-the proposal are private repository artifacts retained for three days; reports
+The PR body links the run so you can see the automatic baseline and browser
+regression results. HTML/JSON reports and
+the proposal are retained as artifacts for three days. Reports
 may contain screenshots or authentication details. Missing reports are called
 out explicitly. Failed tests or a failed Claude Code step leave a failed run and
 a draft PR for inspection when a patch exists. Setup failures appear in the
-workflow logs; a Jira read failure or empty patch creates no PR. Declining the
-environment approval, or letting it expire, leaves the draft PR in place with
-the baseline result in the workflow logs. Reruns create a fresh branch and draft PR
+workflow logs. A Jira read failure or empty patch creates no PR.
+Reruns create a fresh branch and draft PR
 rather than overwriting work.
 
-GitHub's built-in token does not trigger the separate PR/push workflows; the
-Playwright job in this workflow is the validation for the generated patch.
-`playwright.yml` takes over once you push a correction to the branch yourself,
-and asks for approval again as a same-repo pull request. Review the diff and
+The Jira workflow calls regression directly, so it can validate the draft even
+if GitHub holds separate PR checks for approval after automation opens it.
+`playwright.yml` also runs when you push a correction to the branch and asks
+for approval before accessing the shared test keys. Review the diff and
 results, make any corrections, and decide when to mark the PR ready and merge it
 yourself. Jira status transitions stay manual.
 
