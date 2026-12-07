@@ -28,6 +28,7 @@ import {
   loadMyRepairs,
   loadRepairForTechnician,
   loadRepairQueue,
+  publishRepairPlan,
   saveRepairRequest,
   startRepairReview,
 } from "@/lib/repairs/server";
@@ -111,6 +112,75 @@ describe("starting a review", () => {
       ok: false,
       reason: "not_found",
     });
+  });
+});
+
+describe("publishing a repair plan", () => {
+  const plan = {
+    findings: "The charging port is worn and the contacts are bent.",
+    proposedRepair: "Replace the charging port assembly.",
+  };
+
+  async function inReviewRequest(): Promise<string> {
+    signInAs("user_a", "customer");
+    const saved = await saveRepairRequest(input, randomUUID());
+    const id = saved.ok ? saved.id : "";
+    signInAs("tech_1", "technician");
+    await startRepairReview(id);
+    return id;
+  }
+
+  it("lets a technician publish; the owner then loads Plan Ready and the plan", async () => {
+    const id = await inReviewRequest();
+
+    expect(await publishRepairPlan(id, plan)).toEqual({ ok: true });
+    const detail = await loadRepairForTechnician(id);
+    expect(detail.ok && detail.data?.status).toBe("plan_ready");
+    expect(detail.ok && detail.data?.plan).toMatchObject(plan);
+
+    signInAs("user_a", "customer");
+    const mine = await loadMyRepair(id);
+    expect(mine.ok && mine.data?.status).toBe("plan_ready");
+    expect(mine.ok && mine.data?.plan).toMatchObject(plan);
+
+    // Another customer cannot read it: same answer as a missing request.
+    signInAs("user_b", "customer");
+    expect(await loadMyRepair(id)).toEqual({ ok: true, data: null });
+  });
+
+  it("rejects customers (owner included) with a 403 and signed-out visitors with a redirect", async () => {
+    const id = await inReviewRequest();
+
+    signInAs("user_a", "customer");
+    await expect(publishRepairPlan(id, plan)).rejects.toThrow("403");
+    signInAs("user_b", "customer");
+    await expect(publishRepairPlan(id, plan)).rejects.toThrow("403");
+    signedOut();
+    await expect(publishRepairPlan(id, plan)).rejects.toThrow("NEXT_REDIRECT");
+
+    const [doc] = await rawRepairDocs();
+    expect(doc.data.status).toBe("in_review");
+    expect(doc.data.plan).toBeUndefined();
+  });
+
+  it("reports invalid text, Submitted requests, and missing requests without writing", async () => {
+    signInAs("user_a", "customer");
+    const saved = await saveRepairRequest(input, randomUUID());
+    const id = saved.ok ? saved.id : "";
+
+    signInAs("tech_1", "technician");
+    expect(await publishRepairPlan(id, plan)).toEqual({ ok: false, reason: "not_in_review" });
+    expect(await publishRepairPlan(id, { ...plan, findings: "   " })).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+    expect(await publishRepairPlan("0".repeat(40), plan)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    const [doc] = await rawRepairDocs();
+    expect(doc.data.status).toBe("submitted");
+    expect(doc.data.plan).toBeUndefined();
   });
 });
 
@@ -199,6 +269,12 @@ describe("failures are not shown as empty lists", () => {
       ok: false,
       reason: "unavailable",
     });
+    expect(
+      await publishRepairPlan("a".repeat(40), {
+        findings: "Worn port.",
+        proposedRepair: "Replace the port.",
+      }),
+    ).toEqual({ ok: false, reason: "unavailable" });
 
     // Logs name the operation and error type only: no messages, no user input.
     const logged = log.mock.calls.flat().join(" ");

@@ -130,6 +130,36 @@ export async function startRepairReview(id: string): Promise<StartReviewResult> 
   }
 }
 
+export type PublishPlanResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "invalid" | "not_found" | "not_in_review" | "unavailable";
+    };
+
+/**
+ * Technicians only: publishes the diagnosis and proposed repair and moves an
+ * In Review request to Plan Ready. Customers get a 403 and signed-out
+ * visitors are redirected before anything is read or written.
+ */
+export async function publishRepairPlan(
+  id: string,
+  input: unknown,
+): Promise<PublishPlanResult> {
+  const actor = actorFrom(await requireRole("technician"));
+  try {
+    const outcome = await store().publishPlan(actor, id, input);
+    if (!outcome) return { ok: false, reason: "not_found" };
+    return outcome.published ? { ok: true } : { ok: false, reason: "not_in_review" };
+  } catch (error) {
+    if (error instanceof RepairValidationError) {
+      return { ok: false, reason: "invalid" };
+    }
+    logFailure("publishPlan", error);
+    return { ok: false, reason: "unavailable" };
+  }
+}
+
 /** Technicians only: any request's details. */
 export async function loadRepairForTechnician(
   id: string,

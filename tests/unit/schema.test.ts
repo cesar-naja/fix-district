@@ -1,21 +1,92 @@
 import { describe, expect, it } from "vitest";
 import {
   LIMITS,
+  PLAN_LIMITS,
   STATUS_LABEL,
   isRepairStatus,
   isValidRepairId,
   isValidRequestKey,
+  validatePlanInput,
   validateRepairInput,
 } from "@/lib/repairs/schema";
 
 describe("repair statuses", () => {
-  it("knows Submitted and In Review, and nothing else", () => {
-    expect(STATUS_LABEL).toEqual({ submitted: "Submitted", in_review: "In Review" });
+  it("knows Submitted, In Review, and Plan Ready, and nothing else", () => {
+    expect(STATUS_LABEL).toEqual({
+      submitted: "Submitted",
+      in_review: "In Review",
+      plan_ready: "Plan Ready",
+    });
     expect(isRepairStatus("submitted")).toBe(true);
     expect(isRepairStatus("in_review")).toBe(true);
-    for (const value of ["In Review", "completed", "", undefined, null, 1]) {
+    expect(isRepairStatus("plan_ready")).toBe(true);
+    for (const value of ["In Review", "Plan Ready", "completed", "", undefined, null, 1]) {
       expect(isRepairStatus(value)).toBe(false);
     }
+  });
+});
+
+describe("validatePlanInput", () => {
+  const plan = {
+    findings: "The battery is swollen.",
+    proposedRepair: "Replace the battery.",
+  };
+
+  it("accepts both fields, trimming surrounding whitespace and keeping line breaks", () => {
+    expect(
+      validatePlanInput({
+        findings: "  The battery is swollen.\r\nThe frame is fine.  ",
+        proposedRepair: "\tReplace the battery.\n",
+      }),
+    ).toEqual({
+      ok: true,
+      data: {
+        findings: "The battery is swollen.\nThe frame is fine.",
+        proposedRepair: "Replace the battery.",
+      },
+    });
+  });
+
+  it("requires both fields and rejects blank or whitespace-only text", () => {
+    for (const blank of [undefined, null, "", "   ", "\n\t \r\n", 42]) {
+      const missingFindings = validatePlanInput({ ...plan, findings: blank });
+      expect(missingFindings.ok).toBe(false);
+      expect(!missingFindings.ok && Object.keys(missingFindings.errors)).toEqual(["findings"]);
+
+      const missingRepair = validatePlanInput({ ...plan, proposedRepair: blank });
+      expect(missingRepair.ok).toBe(false);
+      expect(!missingRepair.ok && Object.keys(missingRepair.errors)).toEqual(["proposedRepair"]);
+    }
+    const neither = validatePlanInput({});
+    expect(!neither.ok && neither.errors).toEqual({
+      findings: "Describe what you found.",
+      proposedRepair: "Describe the repair you propose.",
+    });
+  });
+
+  it("returns the cleaned values on failure so the form can keep them", () => {
+    const result = validatePlanInput({ findings: " Worn port ", proposedRepair: "  " });
+    expect(result).toEqual({
+      ok: false,
+      errors: { proposedRepair: "Describe the repair you propose." },
+      values: { findings: "Worn port", proposedRepair: "" },
+    });
+  });
+
+  it("enforces the length limits", () => {
+    expect(
+      validatePlanInput({ ...plan, findings: "x".repeat(PLAN_LIMITS.findings.max) }).ok,
+    ).toBe(true);
+    const tooLong = validatePlanInput({
+      ...plan,
+      proposedRepair: "x".repeat(PLAN_LIMITS.proposedRepair.max + 1),
+    });
+    expect(!tooLong.ok && tooLong.errors.proposedRepair).toMatch(/characters or fewer/);
+  });
+
+  it("ignores any other field", () => {
+    const result = validatePlanInput({ ...plan, status: "plan_ready" } as never);
+    expect(result).toEqual({ ok: true, data: plan });
   });
 });
 

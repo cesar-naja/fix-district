@@ -8,12 +8,13 @@ import {
   PanelSection,
 } from "@/components/dashboard/dashboard-frame";
 import { deviceName, referenceCode } from "@/components/repairs/format";
+import { PublishPlanForm } from "@/components/repairs/publish-plan-form";
 import { RepairDetailView } from "@/components/repairs/repair-detail";
 import { StartReviewForm } from "@/components/repairs/start-review-form";
 import { ButtonLink } from "@/components/ui/button-link";
 import { requireRole } from "@/lib/auth/access";
 import { loadRepairForTechnician } from "@/lib/repairs/server";
-import { startReview } from "./actions";
+import { publishPlan, startReview } from "./actions";
 
 export const metadata: Metadata = {
   title: "Repair request",
@@ -54,15 +55,20 @@ async function QueuedRepair({ params }: { params: Promise<{ id: string }> }) {
 
   const repair = result.data;
   const canStartReview = repair.status === "submitted";
+  const canPublishPlan = repair.status === "in_review";
+  const intro = {
+    submitted:
+      "Start the review to let the customer know the shop is looking at this request. Estimates and assignment are not available yet.",
+    in_review:
+      "This request is in review. When you know what’s wrong, write what you found and the repair you propose, then publish the plan for the customer.",
+    plan_ready:
+      "The repair plan is published and the customer can see it. Customer approval, estimates, and starting the repair are not available yet.",
+  }[repair.status];
   return (
     <DashboardFrame
       eyebrow={`Repair request · Ref ${referenceCode(repair.id)}`}
       title={deviceName(repair)}
-      intro={
-        canStartReview
-          ? "Start the review to let the customer know the shop is looking at this request. Estimates and assignment are not available yet."
-          : "This request is in review. Estimates and assignment are not available yet."
-      }
+      intro={intro}
     >
       <PanelSection id="repair-details" heading="Request details" actions={back}>
         <RepairDetailView
@@ -70,6 +76,11 @@ async function QueuedRepair({ params }: { params: Promise<{ id: string }> }) {
           statusControl={
             canStartReview ? (
               <StartReviewForm repairId={repair.id} action={startReview} />
+            ) : null
+          }
+          planControl={
+            canPublishPlan ? (
+              <PublishPlanForm repairId={repair.id} action={publishPlan} />
             ) : null
           }
         />

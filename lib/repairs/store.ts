@@ -8,12 +8,19 @@ import {
   isRepairStatus,
   isValidRepairId,
   isValidRequestKey,
+  validatePlanInput,
   validateRepairInput,
   type DeviceType,
+  type PlanInput,
   type RepairInput,
   type RepairStatus,
 } from "@/lib/repairs/schema";
-import type { RepairDetail, RepairList, RepairSummary } from "@/lib/repairs/types";
+import type {
+  RepairDetail,
+  RepairList,
+  RepairPlan,
+  RepairSummary,
+} from "@/lib/repairs/types";
 
 /**
  * Data-access layer for repair requests (Firestore, via Firebase Admin).
@@ -108,10 +115,41 @@ function toSummary(id: string, data: FirebaseFirestore.DocumentData): RepairSumm
   };
 }
 
+/**
+ * The published plan, or null while the request is not Plan Ready. A plan is
+ * only ever shown together with the Plan Ready status, so an unpublished plan
+ * can never reach a screen.
+ */
+function toPlan(status: RepairStatus, data: FirebaseFirestore.DocumentData): RepairPlan | null {
+  if (status !== "plan_ready") return null;
+  const plan: unknown = data.plan;
+  if (typeof plan !== "object" || plan === null) throw new RepairDataError();
+  const { findings, proposedRepair, publishedAt } = plan as Record<string, unknown>;
+  if (
+    typeof findings !== "string" ||
+    typeof proposedRepair !== "string" ||
+    !(publishedAt instanceof Timestamp)
+  ) {
+    throw new RepairDataError();
+  }
+  return { findings, proposedRepair, publishedAt: publishedAt.toDate().toISOString() };
+}
+
 function toDetail(id: string, data: FirebaseFirestore.DocumentData): RepairDetail {
   if (typeof data.description !== "string") throw new RepairDataError();
-  return { ...toSummary(id, data), description: data.description };
+  const summary = toSummary(id, data);
+  return {
+    ...summary,
+    description: data.description,
+    plan: toPlan(summary.status, data),
+  };
 }
+
+/** Outcome of publishing a plan; null from publishPlan means "no such request". */
+export type PublishPlanOutcome =
+  | { published: true; status: "plan_ready" }
+  /** The request was not In Review, so nothing was written. */
+  | { published: false; status: RepairStatus };
 
 export function createRepairStore(db: Firestore) {
   const collection = db.collection(REPAIRS_COLLECTION);
@@ -234,6 +272,48 @@ export function createRepairStore(db: Firestore) {
         const next: RepairStatus = "in_review";
         transaction.update(ref, { status: next });
         return next;
+      });
+    },
+
+    /**
+     * Technicians only: saves the diagnosis and proposed repair and moves the
+     * request from In Review to Plan Ready, in one transaction, so either both
+     * are saved or neither is. Any other status (Submitted, or already Plan
+     * Ready) is left untouched and reported back. Only `status` and `plan` are
+     * written; the plan text is re-validated here. Returns null when the
+     * request does not exist.
+     */
+    async publishPlan(
+      actor: Actor,
+      id: string,
+      input: unknown,
+    ): Promise<PublishPlanOutcome | null> {
+      assertActor(actor, "technician");
+      const result = validatePlanInput(
+        (typeof input === "object" && input !== null ? input : {}) as Partial<
+          Record<keyof PlanInput, unknown>
+        >,
+      );
+      if (!result.ok) throw new RepairValidationError();
+      if (!isValidRepairId(id)) return null;
+
+      const ref = collection.doc(id);
+      return db.runTransaction(async (transaction): Promise<PublishPlanOutcome | null> => {
+        const doc = await transaction.get(ref);
+        const data = doc.data();
+        if (!doc.exists || !data) return null;
+        // Validates the stored record before writing to it.
+        const { status } = toSummary(doc.id, data);
+        if (status !== "in_review") return { published: false, status };
+        transaction.update(ref, {
+          status: "plan_ready" satisfies RepairStatus,
+          plan: {
+            findings: result.data.findings,
+            proposedRepair: result.data.proposedRepair,
+            publishedAt: FieldValue.serverTimestamp(),
+          },
+        });
+        return { published: true, status: "plan_ready" };
       });
     },
   };
