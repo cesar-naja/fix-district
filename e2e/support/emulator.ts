@@ -40,6 +40,8 @@ export type StoredRepair = {
   model: unknown;
   description: unknown;
   status: unknown;
+  /** The published repair plan ({ findings, proposedRepair, publishedAt }), if any. */
+  plan: { findings: unknown; proposedRepair: unknown } | undefined;
   createdAt: string | null;
 };
 
@@ -122,6 +124,7 @@ export function createEmulatorData(
       return snapshot.docs.map((doc) => {
         const data = doc.data();
         const createdAt: unknown = data.createdAt;
+        const plan: unknown = data.plan;
         return {
           id: doc.id,
           deviceType: data.deviceType,
@@ -129,6 +132,13 @@ export function createEmulatorData(
           model: data.model,
           description: data.description,
           status: data.status,
+          plan:
+            typeof plan === "object" && plan !== null
+              ? {
+                  findings: (plan as Record<string, unknown>).findings,
+                  proposedRepair: (plan as Record<string, unknown>).proposedRepair,
+                }
+              : undefined,
           createdAt: createdAt instanceof Timestamp ? createdAt.toDate().toISOString() : null,
         };
       });

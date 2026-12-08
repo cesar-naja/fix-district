@@ -16,14 +16,16 @@ export const DEVICE_TYPE_LABEL: Record<DeviceType, string> = {
 
 /**
  * Repair statuses, in workflow order. Always assigned by the server: new
- * requests start as "submitted", and a technician can move one to "in_review".
+ * requests start as "submitted", a technician can move one to "in_review",
+ * and publishing a repair plan moves an "in_review" request to "plan_ready".
  */
-export const REPAIR_STATUSES = ["submitted", "in_review"] as const;
+export const REPAIR_STATUSES = ["submitted", "in_review", "plan_ready"] as const;
 export type RepairStatus = (typeof REPAIR_STATUSES)[number];
 export const INITIAL_STATUS: RepairStatus = "submitted";
 export const STATUS_LABEL: Record<RepairStatus, string> = {
   submitted: "Submitted",
   in_review: "In Review",
+  plan_ready: "Plan Ready",
 };
 
 export function isRepairStatus(value: unknown): value is RepairStatus {
@@ -149,4 +151,71 @@ const ID_PATTERN = /^[0-9a-f]{40}$/;
 
 export function isValidRepairId(value: unknown): value is string {
   return typeof value === "string" && ID_PATTERN.test(value);
+}
+
+/* ---------------------------------------------------------------------------
+ * Repair plan: the technician's diagnosis and proposed repair, written for
+ * the customer. Same split as above: the form uses this for hints, the server
+ * uses it for enforcement.
+ * ------------------------------------------------------------------------- */
+
+export const PLAN_LIMITS = {
+  findings: { max: 2000 },
+  proposedRepair: { max: 2000 },
+} as const;
+
+export type PlanInput = {
+  /** "What we found": the diagnosis, in plain language. */
+  findings: string;
+  /** "Proposed repair": what the shop recommends doing. */
+  proposedRepair: string;
+};
+
+export type PlanFieldName = keyof PlanInput;
+export type PlanFieldErrors = Partial<Record<PlanFieldName, string>>;
+/** What the plan form posts, as plain strings (also used to re-fill it). */
+export type PlanFormValues = Record<PlanFieldName, string>;
+
+export const EMPTY_PLAN_VALUES: PlanFormValues = { findings: "", proposedRepair: "" };
+
+/** Customer-facing field names, shared by the form and the published view. */
+export const PLAN_FIELD_LABEL: Record<PlanFieldName, string> = {
+  findings: "What we found",
+  proposedRepair: "Proposed repair",
+};
+
+export type PlanValidationResult =
+  | { ok: true; data: PlanInput }
+  | { ok: false; errors: PlanFieldErrors; values: PlanFormValues };
+
+/**
+ * Validates an untrusted repair plan. Only the two plan fields are read, and
+ * blank or whitespace-only text is rejected.
+ */
+export function validatePlanInput(raw: {
+  [K in PlanFieldName]?: unknown;
+}): PlanValidationResult {
+  const values: PlanFormValues = {
+    findings: clean(raw.findings, true),
+    proposedRepair: clean(raw.proposedRepair, true),
+  };
+  const errors: PlanFieldErrors = {};
+
+  if (values.findings.length === 0) {
+    errors.findings = "Describe what you found.";
+  } else if (values.findings.length > PLAN_LIMITS.findings.max) {
+    errors.findings = `What we found must be ${PLAN_LIMITS.findings.max.toLocaleString("en-US")} characters or fewer.`;
+  }
+
+  if (values.proposedRepair.length === 0) {
+    errors.proposedRepair = "Describe the repair you propose.";
+  } else if (values.proposedRepair.length > PLAN_LIMITS.proposedRepair.max) {
+    errors.proposedRepair = `The proposed repair must be ${PLAN_LIMITS.proposedRepair.max.toLocaleString("en-US")} characters or fewer.`;
+  }
+
+  if (Object.keys(errors).length > 0) return { ok: false, errors, values };
+  return {
+    ok: true,
+    data: { findings: values.findings, proposedRepair: values.proposedRepair },
+  };
 }

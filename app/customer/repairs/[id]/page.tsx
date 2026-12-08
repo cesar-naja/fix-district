@@ -56,7 +56,11 @@ async function MyRepair({ params }: { params: Promise<{ id: string }> }) {
     <DashboardFrame
       eyebrow={`Repair request · Ref ${referenceCode(repair.id)}`}
       title={deviceName(repair)}
-      intro="This is the request you submitted. A technician can see it."
+      intro={
+        repair.plan
+          ? "The technician has published what they found and the repair they recommend. No repair work has been authorized or started."
+          : "This is the request you submitted. A technician can see it."
+      }
     >
       <PanelSection id="repair-details" heading="Request details" actions={back}>
         <RepairDetailView repair={repair} />

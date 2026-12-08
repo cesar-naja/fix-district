@@ -13,9 +13,13 @@ What exists today:
   - Technicians see every submitted request in the **repair queue** on `/technician` and can open details.
   - On a *Submitted* request's detail page a technician can select **Start review**, which saves the status
     *In Review*. The queue and the customer's pages show it on their next load. Only technicians can change a
-    status, and this is the only transition so far.
+    status.
+  - On an *In Review* request a technician writes **What we found** and **Proposed repair** (both required) and
+    selects **Publish repair plan**, which saves both and the status *Plan Ready* in one transaction. The owner
+    then sees the plan on their request's detail page; other customers cannot. Publishing does not authorize
+    the repair.
 
-Not built yet: later status changes, estimates, technician assignment, payments, uploads, emails, AI features, and Clerk Organizations.
+Not built yet: customer approval or decline of a plan, later status changes, estimates, notifications, technician assignment, payments, uploads, emails, AI features, and Clerk Organizations.
 
 ## Run it
 

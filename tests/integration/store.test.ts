@@ -259,8 +259,10 @@ describe("customer reads and isolation", () => {
       "deviceType",
       "id",
       "model",
+      "plan",
       "status",
     ]);
+    expect(detail!.plan).toBeNull();
     expect(JSON.stringify([list, detail])).not.toContain(customerA.userId);
   });
 
@@ -459,5 +461,190 @@ describe("starting a review (Submitted → In Review)", () => {
     await expect(store().startReview(technician, id)).rejects.toThrow();
     const [{ data }] = await rawRepairDocs();
     expect(data.status).toBe("submitted");
+  });
+});
+
+describe("publishing a repair plan (In Review → Plan Ready)", () => {
+  const plan = {
+    findings: "The SSD is failing its health checks.\nThe boot loader is intact.",
+    proposedRepair: "Replace the SSD and restore the system from the latest backup.",
+  };
+
+  async function inReview(owner: Actor = customerA): Promise<string> {
+    const { id } = await store().createForCustomer(owner, input, randomUUID());
+    await store().startReview(technician, id);
+    return id;
+  }
+
+  it("saves both fields and Plan Ready together, visible to the technician and the owner after a reload", async () => {
+    const id = await inReview();
+    const before = Date.now();
+
+    expect(await store().publishPlan(technician, id, plan)).toEqual({
+      published: true,
+      status: "plan_ready",
+    });
+
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("plan_ready");
+    expect(data.plan).toMatchObject(plan);
+    expect(data.plan.publishedAt).toBeInstanceOf(Timestamp);
+    expect(Math.abs(data.plan.publishedAt.toMillis() - before)).toBeLessThan(60_000);
+
+    // A fresh store models a reload.
+    const reloaded = createRepairStore(testDb());
+    const forTechnician = await reloaded.getForTechnician(technician, id);
+    expect(forTechnician?.status).toBe("plan_ready");
+    expect(forTechnician?.plan).toMatchObject(plan);
+    const forOwner = await reloaded.getForCustomer(customerA, id);
+    expect(forOwner?.status).toBe("plan_ready");
+    expect(forOwner?.plan).toEqual({
+      ...plan,
+      publishedAt: data.plan.publishedAt.toDate().toISOString(),
+    });
+    expect((await reloaded.listForCustomer(customerA)).items[0].status).toBe("plan_ready");
+    // Lists never carry the plan.
+    expect(Object.keys((await reloaded.listQueue(technician)).items[0])).not.toContain("plan");
+  });
+
+  it("does not let another customer read the plan", async () => {
+    const id = await inReview(customerA);
+    await store().publishPlan(technician, id, plan);
+    expect(await store().getForCustomer(customerB, id)).toBeNull();
+    expect((await store().listForCustomer(customerB)).items).toHaveLength(0);
+  });
+
+  it("changes only status and plan, and only of that request", async () => {
+    const target = await inReview();
+    const sibling = await inReview();
+    const before = await rawRepairDocs();
+
+    await store().publishPlan(technician, target, { ...plan, status: "done", ownerId: "x" });
+
+    const after = await rawRepairDocs();
+    for (const doc of after) {
+      const old = before.find((d) => d.id === doc.id)!;
+      if (doc.id === target) {
+        const { plan: savedPlan, ...rest } = doc.data;
+        expect(rest).toEqual({ ...old.data, status: "plan_ready" });
+        expect(Object.keys(savedPlan).sort()).toEqual([
+          "findings",
+          "proposedRepair",
+          "publishedAt",
+        ]);
+      } else {
+        expect(doc.data).toEqual(old.data);
+      }
+    }
+    expect(after.find((d) => d.id === sibling)?.data.status).toBe("in_review");
+  });
+
+  it("does not let a Submitted request skip straight to Plan Ready", async () => {
+    const { id } = await store().createForCustomer(customerA, input, randomUUID());
+    expect(await store().publishPlan(technician, id, plan)).toEqual({
+      published: false,
+      status: "submitted",
+    });
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("submitted");
+    expect(data.plan).toBeUndefined();
+    expect((await store().getForCustomer(customerA, id))?.plan).toBeNull();
+  });
+
+  it("does not overwrite a plan that is already published", async () => {
+    const id = await inReview();
+    await store().publishPlan(technician, id, plan);
+    expect(
+      await store().publishPlan(technician, id, {
+        findings: "Something else.",
+        proposedRepair: "Something else.",
+      }),
+    ).toEqual({ published: false, status: "plan_ready" });
+    const [{ data }] = await rawRepairDocs();
+    expect(data.plan).toMatchObject(plan);
+  });
+
+  it("publishes exactly once under concurrent calls", async () => {
+    const id = await inReview();
+    const results = await Promise.all(
+      Array.from({ length: 3 }, (_, i) =>
+        store().publishPlan(technician, id, { ...plan, findings: `Finding ${i}` }),
+      ),
+    );
+    expect(results.filter((result) => result?.published)).toHaveLength(1);
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("plan_ready");
+  });
+
+  it("rejects blank or whitespace-only text without writing", async () => {
+    const id = await inReview();
+    const invalid: unknown[] = [
+      { ...plan, findings: "" },
+      { ...plan, proposedRepair: "  \n\t " },
+      { findings: plan.findings },
+      null,
+    ];
+    for (const bad of invalid) {
+      await expect(store().publishPlan(technician, id, bad)).rejects.toBeInstanceOf(
+        RepairValidationError,
+      );
+    }
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("in_review");
+    expect(data.plan).toBeUndefined();
+  });
+
+  it("rejects customers (including the owner) and fake actors, changing nothing", async () => {
+    const id = await inReview();
+    const actors: Actor[] = [
+      customerA,
+      customerB,
+      { userId: "", role: "technician" },
+      { userId: "u", role: "admin" as never },
+    ];
+    for (const actor of actors) {
+      await expect(store().publishPlan(actor, id, plan)).rejects.toBeInstanceOf(
+        RepairAccessError,
+      );
+    }
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("in_review");
+    expect(data.plan).toBeUndefined();
+  });
+
+  it("returns null for unknown or malformed IDs without creating anything", async () => {
+    for (const bad of ["f".repeat(40), "", "../x", "A".repeat(40)]) {
+      expect(await store().publishPlan(technician, bad, plan)).toBeNull();
+    }
+    expect(await rawRepairDocs()).toHaveLength(0);
+  });
+
+  it("treats a Plan Ready record without a valid plan as malformed", async () => {
+    const id = "d".repeat(40);
+    await testDb().collection(REPAIRS_COLLECTION).doc(id).set({
+      ownerId: customerA.userId,
+      deviceType: "phone",
+      brand: "B",
+      model: "M",
+      description: "a Plan Ready record whose plan is missing",
+      status: "plan_ready",
+      createdAt: Timestamp.now(),
+    });
+    await expect(store().getForCustomer(customerA, id)).rejects.toThrow();
+  });
+
+  it("never shows plan text stored on a request that is not Plan Ready", async () => {
+    const id = "e".repeat(40);
+    await testDb().collection(REPAIRS_COLLECTION).doc(id).set({
+      ownerId: customerA.userId,
+      deviceType: "phone",
+      brand: "B",
+      model: "M",
+      description: "an In Review record with an unpublished plan",
+      status: "in_review",
+      plan: { findings: "draft", proposedRepair: "draft", publishedAt: Timestamp.now() },
+      createdAt: Timestamp.now(),
+    });
+    expect((await store().getForCustomer(customerA, id))?.plan).toBeNull();
   });
 });

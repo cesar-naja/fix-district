@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import type { RepairDetail } from "@/lib/repairs/types";
+import { PLAN_FIELD_LABEL, type PlanFieldName } from "@/lib/repairs/schema";
+import type { RepairDetail, RepairPlan } from "@/lib/repairs/types";
 import {
   deviceName,
   deviceTypeLabel,
@@ -10,14 +11,18 @@ import {
 
 /**
  * View of one repair request. `statusControl`, when given, is rendered under
- * the facts (the technician's "Start review" form); otherwise it is read-only.
+ * the facts (the technician's "Start review" form), and `planControl` under
+ * the description (the technician's "Publish repair plan" form); otherwise it
+ * is read-only. A published plan is shown to everyone who can see the request.
  */
 export function RepairDetailView({
   repair,
   statusControl,
+  planControl,
 }: {
   repair: RepairDetail;
   statusControl?: ReactNode;
+  planControl?: ReactNode;
 }) {
   const facts: { term: string; value: ReactNode }[] = [
     { term: "Status", value: statusLabel(repair) },
@@ -53,7 +58,37 @@ export function RepairDetailView({
         <p className="prose-measure mt-5 whitespace-pre-wrap break-words text-lg">
           {repair.description}
         </p>
+        {repair.plan ? <PublishedPlan plan={repair.plan} /> : null}
+        {planControl}
       </div>
     </div>
+  );
+}
+
+function PublishedPlan({ plan }: { plan: RepairPlan }) {
+  const parts: { name: PlanFieldName; text: string }[] = [
+    { name: "findings", text: plan.findings },
+    { name: "proposedRepair", text: plan.proposedRepair },
+  ];
+  return (
+    <section
+      aria-labelledby="repair-plan-heading"
+      className="mt-10 border-2 border-ink bg-paper p-6 sm:p-8"
+    >
+      <h2 id="repair-plan-heading" className="display text-2xl sm:text-3xl">
+        Repair plan
+      </h2>
+      <p className="mt-2 label text-muted">
+        Published <time dateTime={plan.publishedAt}>{formatSubmitted(plan.publishedAt)}</time>
+      </p>
+      {parts.map((part) => (
+        <section key={part.name} aria-labelledby={`plan-${part.name}-heading`} className="mt-6">
+          <h3 id={`plan-${part.name}-heading`} className="font-bold">
+            {PLAN_FIELD_LABEL[part.name]}
+          </h3>
+          <p className="prose-measure mt-2 whitespace-pre-wrap break-words">{part.text}</p>
+        </section>
+      ))}
+    </section>
   );
 }
