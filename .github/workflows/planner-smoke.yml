@@ -1,0 +1,168 @@
+name: Planner smoke (fixture only)
+
+# Exercises the real Planner eligibility check and the real `Start Planner`
+# approval job (planner-start.yml, environment `planner-approval`) against
+# sample regression results for same-repository PR #9. It uses no Jira, Claude
+# or Clerk credentials, makes no external service calls, never runs the feature
+# app, and posts no PR comments. The live Jira workflow is not touched and
+# keeps its own default-branch restriction.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: planner-smoke-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SMOKE_PR: '9'
+
+jobs:
+  scope:
+    name: Smoke scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - id: scope
+        run: |
+          if [ "$PR_NUMBER" = "$SMOKE_PR" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then run=true; else run=false; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "Smoke run: $run (PR #$PR_NUMBER from $HEAD_REPO)" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+
+  # --- Failing sample regression: Start Planner must be skipped. -------------
+  gate-fail:
+    name: Planner gate (sample failing regression)
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: node .github/scripts/planner-smoke.mjs sample-report fail
+      - name: Run the existing Planner eligibility check
+        id: gate
+        run: node .github/scripts/playwright-planner.mjs gate
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASELINE_RESULT: success
+          REGRESSION_RESULT: failure
+          REGRESSION_OUTCOME: failure
+          RESULTS_DIR: ${{ runner.temp }}/results
+
+  start-fail:
+    name: Start Planner (sample failing regression)
+    needs: gate-fail
+    if: ${{ needs.gate-fail.outputs.eligible == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/planner-start.yml
+    with:
+      head_sha: ${{ github.event.pull_request.head.sha }}
+
+  assert-fail:
+    name: Assert failing sample skipped Start Planner
+    needs: [scope, gate-fail, start-fail]
+    if: ${{ !cancelled() && needs.scope.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          test "$ELIGIBLE" = "false"
+          test "$START" = "skipped"
+          echo "Failing sample: eligible=$ELIGIBLE, Start Planner $START." >> "$GITHUB_STEP_SUMMARY"
+        env:
+          ELIGIBLE: ${{ needs.gate-fail.outputs.eligible }}
+          START: ${{ needs.start-fail.result }}
+
+  # --- Passing sample regression: wait for approval, then sample plan. -------
+  gate-pass:
+    name: Planner gate (sample passing regression)
+    needs: scope
+    if: ${{ needs.scope.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: node .github/scripts/planner-smoke.mjs sample-report pass
+      - name: Run the existing Planner eligibility check
+        id: gate
+        run: node .github/scripts/playwright-planner.mjs gate
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASELINE_RESULT: success
+          REGRESSION_RESULT: success
+          REGRESSION_OUTCOME: success
+          RESULTS_DIR: ${{ runner.temp }}/results
+      - name: Assert passing sample is eligible
+        run: test "$ELIGIBLE" = "true"
+        env:
+          ELIGIBLE: ${{ steps.gate.outputs.eligible }}
+
+  start-pass:
+    name: Start Planner (sample passing regression)
+    needs: gate-pass
+    if: ${{ needs.gate-pass.outputs.eligible == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/planner-start.yml
+    with:
+      head_sha: ${{ github.event.pull_request.head.sha }}
+
+  sample-plan:
+    name: Validate and upload sample plan
+    needs: start-pass
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Write and validate the sample plan
+        run: node .github/scripts/planner-smoke.mjs sample-plan
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: planner-smoke-sample-plan
+          path: ${{ runner.temp }}/planner-smoke/
+          if-no-files-found: error
+          retention-days: 3
+
+  assert-pass:
+    name: Assert passing sample completed the handoff
+    needs: [scope, start-pass, sample-plan]
+    if: ${{ !cancelled() && needs.scope.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          test "$START" = "success"
+          test "$SAMPLE_PLAN" = "success"
+        env:
+          START: ${{ needs.start-pass.result }}
+          SAMPLE_PLAN: ${{ needs.sample-plan.result }}

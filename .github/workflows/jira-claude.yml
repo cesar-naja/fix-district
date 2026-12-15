@@ -192,3 +192,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.draft-pr.outputs.pr }}
         run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/test-comment.md"
+
+  # Keep the live Planner off until the generated app runtime is isolated.
+  # When enabled and both checks pass, wait for Start Planner approval before
+  # drafting a coverage plan for the exact tested commit. The handoff stops
+  # for human review. It never changes tests.
+  planner:
+    name: Playwright Planner handoff
+    needs: [draft-pr, baseline, playwright]
+    if: ${{ !cancelled() && vars.PLAYWRIGHT_PLANNER_ENABLED == 'true' && needs.draft-pr.result == 'success' }}
+    uses: ./.github/workflows/playwright-planner.yml
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      head_sha: ${{ needs.draft-pr.outputs.head_sha }}
+      issue_key: ${{ inputs.issue_key }}
+      pr: ${{ needs.draft-pr.outputs.pr }}
+      baseline_result: ${{ needs.baseline.result }}
+      regression_result: ${{ needs.playwright.result }}
+      regression_outcome: ${{ needs.playwright.outputs.outcome }}
+    secrets:
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

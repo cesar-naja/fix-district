@@ -37,6 +37,16 @@ export function finalMessage(raw) {
   return results.length ? results[results.length - 1].result.trim() : '';
 }
 
+// True only for a complete, non-empty, fully green run. testSummary and the
+// Planner gate both use it, so "passed" means the same thing in both.
+export function regressionPassed(report, job, outcome) {
+  const stats = report?.stats ?? {};
+  const counts = ['expected', 'unexpected', 'flaky', 'skipped'];
+  if (counts.some(key => !Number.isInteger(stats[key]) || stats[key] < 0)) return false;
+  const empty = stats.expected + stats.unexpected + stats.flaky === 0;
+  return job === 'success' && outcome === 'success' && !stats.unexpected && !report.errors?.length && !empty;
+}
+
 export function testSummary(report, job, outcome) {
   if (!report) return `Playwright job: ${job}. Test step: ${outcome || 'not run'}. No JSON report was produced; inspect the workflow logs.`;
   const stats = report.stats ?? {};
@@ -44,12 +54,12 @@ export function testSummary(report, job, outcome) {
   if (counts.some(key => !Number.isInteger(stats[key]) || stats[key] < 0)) {
     return `Playwright job: ${job}. Report counts unavailable; inspect the workflow logs.`;
   }
-  const empty = stats.expected + stats.unexpected + stats.flaky === 0;
-  const status = job === 'success' && outcome === 'success' && !stats.unexpected && !report.errors?.length && !empty ? 'PASSED' : 'FAILED / INCOMPLETE';
+  const status = regressionPassed(report, job, outcome) ? 'PASSED' : 'FAILED / INCOMPLETE';
   return `Playwright: **${status}** (job: ${job}, test step: ${outcome || 'not run'}).\n\n${stats.expected} passed, ${stats.unexpected} failed, ${stats.flaky} flaky, ${stats.skipped} skipped. Flaky tests passed on retry.`;
 }
 
-async function prepare() {
+// Reads the story with the read-only Jira credentials from the environment.
+export async function readStory() {
   const key = issueKey(process.env.ISSUE_KEY);
   for (const name of ['JIRA_BASE_URL', 'JIRA_EMAIL', 'JIRA_API_TOKEN']) {
     if (!process.env[name]) throw new Error(`${name} is required.`);
@@ -77,6 +87,11 @@ async function prepare() {
   if (!response.ok) throw new Error(`Jira read failed (HTTP ${response.status}); check credentials and issue access.`);
   const story = await response.json();
   if (story.key !== key || !story.fields?.summary) throw new Error('Jira returned an unexpected issue.');
+  return { key, base, story };
+}
+
+async function prepare() {
+  const { key, base, story } = await readStory();
   const temp = process.env.RUNNER_TEMP;
   writeFileSync(path.join(temp, 'proposal/story.json'), JSON.stringify({ key, url: new URL(`/browse/${key}`, base).href }));
   appendFileSync(process.env.GITHUB_ENV, envBlock('CLAUDE_PROMPT', `Implement Jira issue ${key} in this repository on the prepared feature branch.

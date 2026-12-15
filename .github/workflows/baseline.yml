@@ -37,3 +37,5 @@ jobs:
         run: npm test
       - name: Run E2E framework unit tests
         run: npm run test:e2e:unit
+      - name: Run workflow helper tests
+        run: node --test ".github/scripts/*.test.mjs"
