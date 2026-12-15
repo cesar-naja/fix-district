@@ -122,10 +122,11 @@ jobs:
       # the only access control.
       - name: Open the tunnel to the gateway
         id: tunnel
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           open_tunnel() {
-            local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code probe
+            local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code deadline
+            local readiness_seconds=75 probe=0
             env -u RUN_TOKEN nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate \
               --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$prefix.log" > /dev/null 2>"$prefix.stderr" &
             connector_pid=$!
@@ -144,7 +145,10 @@ jobs:
               echo "Tunnel startup $startup: cloudflared did not report a URL within 25 seconds." >&2
               return 1
             fi
-            for probe in $(seq 1 8); do
+            # Keep the hostname while the connector registers and its DNS record becomes reachable.
+            deadline=$((SECONDS + readiness_seconds))
+            while (( SECONDS < deadline )); do
+              probe=$((probe + 1))
               if ! kill -0 "$connector_pid" 2>/dev/null; then
                 exit_code=0
                 wait "$connector_pid" || exit_code=$?
@@ -172,7 +176,7 @@ jobs:
               fi
               sleep 2
             done
-            echo "Tunnel startup $startup: the tunnel never served the expected gateway identity." >&2
+            echo "Tunnel startup $startup: the tunnel did not serve the expected gateway identity within $readiness_seconds seconds." >&2
             return 1
           }
 

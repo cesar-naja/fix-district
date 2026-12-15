@@ -152,6 +152,9 @@ test('fixture workflow: no secrets, token only via job output, bounded waits, al
   assert.ok(preflight >= 0 && preflight < tunnel);
   assert.match(jobs.app.steps[preflight].run, /127\.0\.0\.1:\$GATEWAY_PORT\/__planner\/identity/);
   assert.match(jobs.app.steps[tunnel].run, /--max-time 5[\s\S]*--write-out '%\{http_code\}'/);
+  assert.equal(jobs.app.steps[tunnel]['timeout-minutes'], 4);
+  assert.match(jobs.app.steps[tunnel].run, /readiness_seconds=75/);
+  assert.match(jobs.app.steps[tunnel].run, /deadline=\$\(\(SECONDS \+ readiness_seconds\)\)[\s\S]*while \(\( SECONDS < deadline \)\)/);
   assert.match(jobs.app.steps[tunnel].run, /for startup in 1 2; do/);
   assert.match(jobs.app.steps[tunnel].run, /2>"\$prefix\.stderr"/);
   assert.match(jobs.app.steps[tunnel].run, /kill -0 "\$connector_pid"[\s\S]*exited with code \$exit_code before reporting a URL/);
