@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt,
+  acceptanceCriteria, agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt,
 } from './playwright-planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -134,6 +134,73 @@ test('plan validation rejects unsupported coverage claims', () => {
   assert.match(errors(covered.replace('## Acceptance criteria coverage', '## Other')), /Missing the "Acceptance criteria coverage" table/);
   assert.match(errors(gap.replace('A browser double-click test gives an independent failure signal for the disabled-button guard.', '—')), /explain the gap/);
   assert.match(errors(covered + '\n'.replace('', ''), { ...OPTIONS, key: 'FD-9' }), /Jira issue must be FD-9/);
+});
+
+test('a plan needs exactly one row per numbered Jira criterion, even when all rows say Keep', () => {
+  const adfList = items => ({ type: 'bulletList', content: items.map(text => ({ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] })) });
+  const story = { key: 'FD-1', fields: { summary: 'Start review', description: { type: 'doc', content: [
+    { type: 'paragraph', content: [{ type: 'text', text: 'Background text' }] },
+    { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Acceptance criteria' }] },
+    adfList(['The customer sees Plan Ready after reload.', 'The customer sees Plan Ready after reload and both published fields.']),
+    { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: 'Notes' }] },
+    adfList(['Not a criterion']),
+  ] } } };
+  const criteria = acceptanceCriteria(story);
+  assert.deepEqual(criteria, [
+    { id: 'AC1', text: 'The customer sees Plan Ready after reload.' },
+    { id: 'AC2', text: 'The customer sees Plan Ready after reload and both published fields.' },
+  ]);
+  assert.match(plannerPrompt({ key: 'FD-1', sha: SHA, plan: planPath('FD-1'), definition: 'D', story, criteria }), /- AC1: The customer sees Plan Ready after reload\.\n- AC2: The customer sees Plan Ready after reload and both published fields\./);
+
+  const row = (label, spec, assertion) => `| ${label} | Keep | \`e2e/tests/repairs/${spec}\` asserts \`${assertion}\` (browser) | Fails if broken. |`;
+  const plan = rows => `# FD-1 coverage plan
+
+## Planner handoff
+
+- Jira issue: FD-1
+- Tested commit: \`${SHA}\`
+- Browser verification: Complete
+- Coverage result: No test changes needed
+- Blocker: None
+
+## Acceptance criteria coverage
+
+| Criterion | Outcome | Evidence (spec, assertion, layer) | Rationale |
+| --- | --- | --- | --- |
+${rows.join('\n')}
+
+## Not browser-verified
+
+- None
+
+## Scenarios for review
+
+None.
+`;
+  const first = row('AC1: The customer sees Plan Ready after reload.', 'technician-start-review.spec.ts', 'toHaveText("Plan Ready")');
+  const second = row('AC2: The customer sees Plan Ready after reload and both published fields.', 'customer-no-technician-access.spec.ts', 'Access denied heading');
+  const check = rows => checkPlan(plan(rows), { ...OPTIONS, criteria });
+
+  // AC1's text is a prefix of AC2's, so text matching would wrongly accept this.
+  const incomplete = check([first]);
+  assert.equal(incomplete.ok, false);
+  assert.equal(incomplete.plan.result, 'No test changes needed');
+  assert.equal(incomplete.errors.length, 1);
+  assert.match(incomplete.errors[0], /^Missing criterion AC2: /);
+  assert.equal(check([second]).errors.length, 1);
+  assert.match(check([second]).errors[0], /^Missing criterion AC1: /);
+
+  const complete = check([first, second]);
+  assert.deepEqual(complete.errors, []);
+  assert.equal(complete.ok, true);
+
+  assert.match(check([first, second, first]).errors.join('\n'), /Duplicate criterion AC1: 2 rows/);
+  assert.match(check([first, second, row('AC3: Extra', 'technician-start-review.spec.ts', 'toHaveText("x1")')]).errors.join('\n'), /Unknown criterion ID AC3/);
+  assert.match(check([first, second, row('The customer sees Plan Ready', 'technician-start-review.spec.ts', 'toHaveText("x1")')]).errors.join('\n'), /Unknown criterion ID in row/);
+  // Per-row evidence checks still apply.
+  assert.match(check([first, second.replace('(browser)', '')]).errors.join('\n'), /name the test layer/);
+
+  assert.match(checkPlan(plan([first, second]), { ...OPTIONS, criteria: [] }).errors.join(), /No acceptance criteria were found/);
 });
 
 test('without a plan, the comment reports a blocker and that nothing was browser-verified', () => {
