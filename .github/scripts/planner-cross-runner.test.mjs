@@ -152,7 +152,12 @@ test('fixture workflow: no secrets, token only via job output, bounded waits, al
   assert.ok(preflight >= 0 && preflight < tunnel);
   assert.match(jobs.app.steps[preflight].run, /127\.0\.0\.1:\$GATEWAY_PORT\/__planner\/identity/);
   assert.match(jobs.app.steps[tunnel].run, /--max-time 5[\s\S]*--write-out '%\{http_code\}'/);
+  assert.match(jobs.app.steps[tunnel].run, /for startup in 1 2; do/);
+  assert.match(jobs.app.steps[tunnel].run, /2>"\$prefix\.stderr"/);
+  assert.match(jobs.app.steps[tunnel].run, /kill -0 "\$connector_pid"[\s\S]*exited with code \$exit_code before reporting a URL/);
+  assert.match(jobs.app.steps[tunnel].run, /wait "\$connector_pid" 2>\/dev\/null \|\| true[\s\S]*Retrying tunnel startup once/);
   const diagnostics = jobs.app.steps[tunnel + 1];
+  assert.match(diagnostics.run, /cloudflared-1\.stderr.*cloudflared-2\.stderr/);
   assert.equal(diagnostics.if, "${{ failure() && steps.tunnel.outcome == 'failure' }}");
   assert.match(diagnostics.run, /replaceAll\(token, '\[redacted\]'\)/);
   const cleanup = jobs.app.steps.at(-1);
