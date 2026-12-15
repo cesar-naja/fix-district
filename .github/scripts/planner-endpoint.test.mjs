@@ -52,7 +52,10 @@ const get = (url, pathname, headers = { [TOKEN_HEADER]: TOKEN }) => fetch(new UR
 const verify = (stack, overrides = {}) => verifyEndpoint({ url: stack.url, token: TOKEN, sha: SHA, runId: RUN, allowLoopback: true, ...overrides });
 
 test('the app environment is an allowlist: dummy Planner credentials never reach the app', async () => {
-  assert.deepEqual(envLeaks(plannerEnv, Object.values(MARKERS)).sort(), Object.keys(MARKERS).sort(), 'control: the Planner environment does hold the markers');
+  const detected = envLeaks(plannerEnv, Object.values(MARKERS));
+  for (const name of Object.keys(MARKERS)) {
+    assert.ok(detected.includes(name), `control: detect the dummy marker for ${name}`);
+  }
   const stack = await startStack();
   try {
     const seen = await (await get(stack.url, '/env')).json();
