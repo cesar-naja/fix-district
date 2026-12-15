@@ -181,8 +181,14 @@ yourself. Jira status transitions stay manual.
 
 ## Playwright Planner handoff
 
-After the baseline and the isolated regression finish, the `planner` job
-(`playwright-planner.yml`) runs:
+The live Planner is off by default. Leave the `PLAYWRIGHT_PLANNER_ENABLED`
+repository Actions variable unset until the credentialed Planner is isolated
+from the generated app runtime. The Jira workflow still creates draft PRs and
+runs the baseline and isolated regression. The fixture-only Planner smoke on
+PR #9 exercises the approval gate and sample artifact separately.
+
+With `PLAYWRIGHT_PLANNER_ENABLED` set to `true`, the `planner` job
+(`playwright-planner.yml`) runs after the baseline and isolated regression finish:
 
 1. **Gate.** If either check failed, was skipped, or the regression report is
    empty, the Planner stays blocked and the draft PR gets a "blocked" comment.

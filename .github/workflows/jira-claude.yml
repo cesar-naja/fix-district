@@ -193,13 +193,14 @@ jobs:
           PR: ${{ needs.draft-pr.outputs.pr }}
         run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/test-comment.md"
 
-  # Blocked unless baseline and regression both passed. Otherwise it waits for one
-  # human approval ("Start Planner"), drafts a coverage plan for the exact tested
-  # commit, and stops for human review. It never changes tests.
+  # Keep the live Planner off until the generated app runtime is isolated.
+  # When enabled and both checks pass, wait for Start Planner approval before
+  # drafting a coverage plan for the exact tested commit. The handoff stops
+  # for human review. It never changes tests.
   planner:
     name: Playwright Planner handoff
     needs: [draft-pr, baseline, playwright]
-    if: ${{ !cancelled() && needs.draft-pr.result == 'success' }}
+    if: ${{ !cancelled() && vars.PLAYWRIGHT_PLANNER_ENABLED == 'true' && needs.draft-pr.result == 'success' }}
     uses: ./.github/workflows/playwright-planner.yml
     permissions:
       contents: read

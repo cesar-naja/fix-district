@@ -76,6 +76,7 @@ const workflow = name => YAML.parse(readFileSync(path.join(root, '.github/workfl
 test('workflow wiring: approval follows the gate, and nothing runs before approval', { skip: !YAML && 'yaml package unavailable' }, () => {
   const caller = workflow('jira-claude.yml').jobs.planner;
   assert.equal(caller.uses, './.github/workflows/playwright-planner.yml');
+  assert.equal(caller.if, "${{ !cancelled() && vars.PLAYWRIGHT_PLANNER_ENABLED == 'true' && needs.draft-pr.result == 'success' }}");
   assert.deepEqual([...caller.needs].sort(), ['baseline', 'draft-pr', 'playwright']);
   const { jobs } = workflow('playwright-planner.yml');
   assert.equal(jobs.start.uses, './.github/workflows/planner-start.yml');
@@ -96,6 +97,7 @@ test('smoke workflow: fixture-only, scoped to same-repo PR #9, uses the real gat
   const text = readFileSync(path.join(root, '.github/workflows/planner-smoke.yml'), 'utf8');
   const smoke = workflow('planner-smoke.yml');
   assert.deepEqual(Object.keys(smoke.on), ['pull_request']);
+  assert.doesNotMatch(JSON.stringify(smoke), /PLAYWRIGHT_PLANNER_ENABLED/);
   assert.deepEqual(smoke.permissions, { contents: 'read' });
   assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /secrets\.|JIRA|ANTHROPIC|CLERK|claude-code-action|temporary-clerk-app|npm (ci|run|exec)|playwright install|gh pr|id-token|\bcurl\b/i);
   assert.match(text, /PR_NUMBER" = "\$SMOKE_PR"/);
