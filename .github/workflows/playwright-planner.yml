@@ -82,19 +82,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
 
-  # The single human approval. Configure the `planner-approval` environment with
-  # required reviewers; this job (and everything after it) waits for them.
+  # The single human approval: the `Start Planner` job in planner-start.yml,
+  # protected by the `planner-approval` environment. Everything after it waits.
   start:
-    name: Start Planner
+    name: Planner approval
     needs: gate
     if: ${{ needs.gate.outputs.eligible == 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    environment: planner-approval
-    steps:
-      - run: echo "Planner approved for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
-    env:
-      HEAD_SHA: ${{ inputs.head_sha }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/planner-start.yml
+    with:
+      head_sha: ${{ inputs.head_sha }}
 
   # Trusted: reads Jira and the Planner definition from the default branch and
   # hands the planning job its prompt, tool list and MCP config as an artifact.

@@ -78,14 +78,52 @@ test('workflow wiring: approval follows the gate, and nothing runs before approv
   assert.equal(caller.uses, './.github/workflows/playwright-planner.yml');
   assert.deepEqual([...caller.needs].sort(), ['baseline', 'draft-pr', 'playwright']);
   const { jobs } = workflow('playwright-planner.yml');
-  assert.equal(jobs.start.environment, 'planner-approval');
+  assert.equal(jobs.start.uses, './.github/workflows/planner-start.yml');
+  assert.equal(workflow('planner-start.yml').jobs.start.environment, 'planner-approval');
+  assert.equal(workflow('planner-start.yml').jobs.start.name, 'Start Planner');
   assert.match(jobs.start.if, /needs\.gate\.outputs\.eligible == 'true'/);
+  // The live workflow keeps its default-branch restriction.
+  assert.match(workflow('jira-claude.yml').jobs.implement.if, /github\.ref_name == github\.event\.repository\.default_branch/);
   assert.deepEqual([].concat(jobs.inputs.needs), ['start']);
   assert.deepEqual([].concat(jobs.plan.needs).sort(), ['inputs', 'start']);
   // The job that runs generated code has no write permission, no OIDC, and no Jira secrets.
   assert.deepEqual(jobs.plan.permissions, { contents: 'read' });
   assert.doesNotMatch(JSON.stringify(jobs.plan), /JIRA_/);
   assert.match(JSON.stringify(jobs.plan), /ref":"\$\{\{ inputs\.head_sha \}\}/);
+});
+
+test('smoke workflow: fixture-only, scoped to same-repo PR #9, uses the real gate and approval job', { skip: !YAML && 'yaml package unavailable' }, async () => {
+  const text = readFileSync(path.join(root, '.github/workflows/planner-smoke.yml'), 'utf8');
+  const smoke = workflow('planner-smoke.yml');
+  assert.deepEqual(Object.keys(smoke.on), ['pull_request']);
+  assert.deepEqual(smoke.permissions, { contents: 'read' });
+  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /secrets\.|JIRA|ANTHROPIC|CLERK|claude-code-action|temporary-clerk-app|npm (ci|run|exec)|playwright install|gh pr|id-token|\bcurl\b/i);
+  assert.match(text, /PR_NUMBER" = "\$SMOKE_PR"/);
+  assert.match(text, /HEAD_REPO" = "\$GITHUB_REPOSITORY"/);
+  for (const job of ['start-fail', 'start-pass']) assert.equal(smoke.jobs[job].uses, './.github/workflows/planner-start.yml');
+  for (const job of ['gate-fail', 'gate-pass']) assert.match(JSON.stringify(smoke.jobs[job]), /playwright-planner\.mjs gate/);
+  assert.match(smoke.jobs['start-fail'].if, /gate-fail\.outputs\.eligible == 'true'/);
+  const failingCheck = smoke.jobs['assert-fail'].steps[0];
+  assert.deepEqual(failingCheck.run.split('\n').slice(0, 2), [
+    'test "$ELIGIBLE" = "false"',
+    'test "$START" = "skipped"',
+  ]);
+  const passingGateCheck = smoke.jobs['gate-pass'].steps.at(-1);
+  assert.equal(passingGateCheck.run, 'test "$ELIGIBLE" = "true"');
+  assert.equal(passingGateCheck.env.ELIGIBLE, '$' + '{{ steps.gate.outputs.eligible }}');
+  assert.match(smoke.jobs['start-pass'].if, /gate-pass\.outputs\.eligible == 'true'/);
+  assert.deepEqual([].concat(smoke.jobs['sample-plan'].needs), ['start-pass']);
+  const passingHandoffCheck = smoke.jobs['assert-pass'];
+  assert.deepEqual(passingHandoffCheck.needs, ['scope', 'start-pass', 'sample-plan']);
+  assert.match(passingHandoffCheck.if, /!cancelled\(\) && needs\.scope\.outputs\.run == 'true'/);
+  assert.equal(passingHandoffCheck.steps[0].run.trim(), 'test "$START" = "success"\ntest "$SAMPLE_PLAN" = "success"');
+  const { sampleReport, samplePlan, SAMPLE_CRITERIA } = await import('./planner-smoke.mjs');
+  assert.equal(gateDecision({ baseline: 'success', regression: 'failure', outcome: 'failure', report: sampleReport('fail') }).eligible, false);
+  assert.equal(gateDecision({ baseline: 'success', regression: 'success', outcome: 'success', report: sampleReport('pass') }).eligible, true);
+  const plan = samplePlan(SHA);
+  assert.match(plan, /^# SAMPLE PLAN/);
+  assert.ok(plan.includes(SHA));
+  assert.deepEqual(checkPlan(plan, { key: 'FD-1', sha: SHA, criteria: SAMPLE_CRITERIA, exists: () => true }).errors, []);
 });
 
 // Path 2 and 3: covered story ends cleanly, gap produces a reviewable plan. -----
