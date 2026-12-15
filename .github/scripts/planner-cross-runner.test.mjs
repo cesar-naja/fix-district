@@ -147,6 +147,14 @@ test('fixture workflow: no secrets, token only via job output, bounded waits, al
   // Bounded waits everywhere, and cleanup runs even on failure.
   for (const name of ['prepare', 'app', 'browser', 'result']) assert.ok(jobs[name]['timeout-minutes'] <= 20, name);
   assert.match(JSON.stringify(jobs.app.steps), /HOLD_MINUTES=12/);
+  const preflight = jobs.app.steps.findIndex(step => step.name === 'Verify the gateway on the app runner');
+  const tunnel = jobs.app.steps.findIndex(step => step.id === 'tunnel');
+  assert.ok(preflight >= 0 && preflight < tunnel);
+  assert.match(jobs.app.steps[preflight].run, /127\.0\.0\.1:\$GATEWAY_PORT\/__planner\/identity/);
+  assert.match(jobs.app.steps[tunnel].run, /--max-time 5[\s\S]*--write-out '%\{http_code\}'/);
+  const diagnostics = jobs.app.steps[tunnel + 1];
+  assert.equal(diagnostics.if, "${{ failure() && steps.tunnel.outcome == 'failure' }}");
+  assert.match(diagnostics.run, /replaceAll\(token, '\[redacted\]'\)/);
   const cleanup = jobs.app.steps.at(-1);
   assert.equal(cleanup.if, '${{ always() }}');
   assert.match(cleanup.run, /pkill -f cloudflared/);

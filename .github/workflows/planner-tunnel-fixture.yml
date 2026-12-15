@@ -102,6 +102,16 @@ jobs:
           timeout 30 bash -c 'until test -s "$DESCRIPTOR_FILE"; do sleep 1; done'
         env:
           RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Verify the gateway on the app runner
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --connect-timeout 3 --max-time 5 \
+            -H "x-planner-token: $RUN_TOKEN" "http://127.0.0.1:$GATEWAY_PORT/__planner/identity" |
+            jq --exit-status --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+              '.service == "planner-endpoint" and .sha == $sha and .runId == $run' > /dev/null
+          echo 'Local gateway serves the expected commit and run.'
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
       - name: Install cloudflared (pinned, checksum verified)
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
@@ -109,8 +119,9 @@ jobs:
           chmod +x "$RUNNER_TEMP/cloudflared"
       # A quick tunnel needs no account and no credential. It is HTTPS, random
       # per run, and unauthenticated at the edge, so the gateway's run token is
-      # the only access control. The log holds only the tunnel URL.
+      # the only access control.
       - name: Open the tunnel to the gateway
+        id: tunnel
         timeout-minutes: 3
         run: |
           nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$RUNNER_TEMP/cloudflared.log" > /dev/null 2>&1 &
@@ -120,14 +131,48 @@ jobs:
             sleep 1
           done
           test -n "$url" || { echo 'cloudflared did not report a tunnel URL.' >&2; exit 1; }
-          echo "PLANNER_ENDPOINT_URL=$url" >> "$GITHUB_ENV"
-          # Wait until the edge routes to the gateway (the token never reaches a log).
-          for _ in $(seq 1 90); do
-            if curl -fs -o /dev/null -H "x-planner-token: $RUN_TOKEN" "$url/__planner/identity"; then echo 'Tunnel is serving.'; exit 0; fi
+          for attempt in $(seq 1 15); do
+            if status="$(curl --silent --show-error --connect-timeout 3 --max-time 5 \
+                --output "$RUNNER_TEMP/tunnel-health.json" --write-out '%{http_code}' \
+                -H "x-planner-token: $RUN_TOKEN" "$url/__planner/identity")"; then
+              if [ "$status" = 200 ] && jq --exit-status --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+                  '.service == "planner-endpoint" and .sha == $sha and .runId == $run' "$RUNNER_TEMP/tunnel-health.json" > /dev/null 2>&1; then
+                echo "PLANNER_ENDPOINT_URL=$url" >> "$GITHUB_ENV"
+                echo 'Tunnel is serving.'
+                exit 0
+              fi
+              if [ "$status" = 530 ] && grep -Eq '\b1033\b' "$RUNNER_TEMP/tunnel-health.json"; then
+                echo "Tunnel probe $attempt: HTTP 530 (Cloudflare error 1033)."
+              elif [ "$status" = 200 ]; then
+                echo "Tunnel probe $attempt: HTTP 200 with an unexpected gateway identity."
+              else
+                echo "Tunnel probe $attempt: HTTP $status."
+              fi
+            else
+              echo "Tunnel probe $attempt: curl exited with code $?."
+            fi
             sleep 2
           done
-          echo 'The tunnel never served the gateway.' >&2
+          echo 'The tunnel never served the expected gateway identity.' >&2
           exit 1
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Show sanitized connector diagnostics
+        if: ${{ failure() && steps.tunnel.outcome == 'failure' }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { existsSync, readFileSync } from 'node:fs';
+          import path from 'node:path';
+
+          const log = path.join(process.env.RUNNER_TEMP, 'cloudflared.log');
+          if (existsSync(log)) {
+            const token = process.env.RUN_TOKEN;
+            const excerpt = readFileSync(log, 'utf8').trimEnd().split(/\r?\n/).slice(-25).join('\n');
+            console.log(token ? excerpt.replaceAll(token, '[redacted]') : excerpt);
+          } else {
+            console.log('Cloudflared did not create a connector log.');
+          }
+          NODE
         env:
           RUN_TOKEN: ${{ needs.prepare.outputs.token }}
       - name: Publish the endpoint (URL, run ID and SHA only)
