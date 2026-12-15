@@ -54,7 +54,7 @@ export function allowedTools(markdown) {
 // secrets that the isolated app does not need removed from its environment.
 // Claude Code launches the server with its own environment; `env -u` keeps the
 // model key and any GitHub token away from the generated app that server starts.
-export const SCRUBBED_ENV = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_RUNTIME_TOKEN'];
+export const SCRUBBED_ENV = ['JIRA_EMAIL', 'JIRA_API_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_RUNTIME_TOKEN'];
 
 export function mcpConfig(cursorMcp) {
   const server = cursorMcp?.mcpServers?.[MCP_SERVER];
@@ -62,6 +62,19 @@ export function mcpConfig(cursorMcp) {
   return {
     mcpServers: {
       [MCP_SERVER]: { command: 'env', args: [...SCRUBBED_ENV.flatMap(name => ['-u', name]), server.command, ...server.args] },
+    },
+  };
+}
+
+// The credentialed Planner never starts the app. Its Playwright MCP server comes
+// from this trusted checkout (e2e/planner/remote.playwright.config.ts) and
+// reaches the isolated app only through PLANNER_ENDPOINT_URL / _TOKEN.
+export const REMOTE_MCP_CONFIG = 'e2e/planner/remote.playwright.config.ts';
+
+export function remoteMcpConfig() {
+  return {
+    mcpServers: {
+      [MCP_SERVER]: { command: 'env', args: [...SCRUBBED_ENV.flatMap(name => ['-u', name]), 'npx', 'playwright', 'run-test-mcp-server', '--config', REMOTE_MCP_CONFIG] },
     },
   };
 }
@@ -81,7 +94,7 @@ export function plannerPrompt({ key, sha, plan, definition, story, criteria = []
 - Tested commit (the exact commit that passed the baseline checks and the isolated Playwright regression; it is checked out): ${sha}
 - Save the plan with \`planner_save_plan\` as \`${plan}\`. Write only that file.
 - MCP tools are named \`mcp__${MCP_SERVER}__<tool>\` here; ignore the \`playwright-test/\` prefix used in the definition above.
-- Use the Fix District rules above for the app server and emulator. The Clerk keys in this job belong to a disposable development app; never print them.
+- The app under test is already running in a separate, isolated job at exactly the tested commit. Do not start an app, an emulator or Clerk: \`planner_setup_page\` runs the trusted seed against that remote app and the browser tools observe it. The run token is private; never print it. If the app is unreachable, report the blocker in the plan header; do not work around it.
 - You may read, search and list files, and use the Playwright MCP tools. You cannot edit repository files, run shell commands, or generate tests. If a tool you need is unavailable, report the blocker in the plan header; do not work around it.
 - Stop after saving the plan. A human reviews it before any test changes.
 - The "Planner handoff" header must say "Tested commit: ${sha}" exactly.
@@ -309,7 +322,7 @@ async function input() {
   const plan = planPath(key);
   const criteria = acceptanceCriteria(story, process.env.JIRA_ACCEPTANCE_CRITERIA_FIELD);
   writeFileSync(path.join(dir, 'prompt.md'), plannerPrompt({ key, sha, plan, definition: agentBody(definition), story, criteria }));
-  writeFileSync(path.join(dir, 'mcp.json'), JSON.stringify(mcpConfig(readJson('.cursor/mcp.json'))));
+  writeFileSync(path.join(dir, 'mcp.json'), JSON.stringify(remoteMcpConfig()));
   writeFileSync(path.join(dir, 'tools.txt'), allowedTools(definition).join(','));
   writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({ key, sha, plan, criteria }));
 }
@@ -322,17 +335,25 @@ function loadPrompt() {
 
 // The Planner may write exactly one new file: its plan. Anything else it touched
 // (tests, product code) fails the check and nothing is uploaded.
+export function endpointFailure({ sha, marker, manifest }) {
+  if (marker?.sha !== sha) return 'The isolated app endpoint was not re-verified at the tested commit after the Planner ran, so no plan is published.';
+  if (manifest?.sha !== sha || !Array.isArray(manifest.files)) return 'The tested commit test file manifest is missing or is for another commit.';
+}
+
 export function changedPaths(porcelain) {
   return porcelain.split('\n').filter(Boolean).map(line => ({ status: line.slice(0, 2), file: line.slice(3).replace(/\\/g, '/') }));
 }
 
 function check() {
   const { key, sha, plan, criteria } = readJson(path.join(process.env.RUNNER_TEMP, 'planner-input/meta.json'));
-  const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const out = path.join(process.env.RUNNER_TEMP, 'planner-output');
   mkdirSync(out, { recursive: true });
-  let failure;
-  if (head !== sha) failure = `The workspace is at ${head}, not the tested commit ${sha}.`;
+  // This is the trusted checkout. The tested commit is attested by the isolated app's endpoint.
+  const endpointDir = path.join(process.env.RUNNER_TEMP, 'planner-endpoint');
+  const manifest = readJson(path.join(endpointDir, 'manifest.json'));
+  // Verification markers live outside the downloaded app artifact, so the app cannot forge them.
+  const verifyDir = path.join(process.env.RUNNER_TEMP, 'planner-verify');
+  let failure = endpointFailure({ sha, marker: readJson(path.join(verifyDir, 'verified-post.json')), manifest });
   const changes = changedPaths(execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }));
   if (!failure && changes.some(change => change.file !== plan)) failure = `The Planner changed files other than its plan: ${changes.filter(change => change.file !== plan).map(change => change.file).join(', ')}.`;
   if (!failure && !existsSync(plan)) failure = `The Planner did not save ${plan}.`;
@@ -345,7 +366,7 @@ function check() {
   }
   const markdown = readFileSync(plan, 'utf8');
   writeFileSync(path.join(out, path.basename(plan)), markdown);
-  const result = checkPlan(markdown, { key, sha, criteria, exists: file => existsSync(file) });
+  const result = checkPlan(markdown, { key, sha, criteria, exists: file => manifest.files.includes(file) });
   writeFileSync(path.join(out, 'status.json'), JSON.stringify({ ok: result.ok, errors: result.errors }));
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Planner coverage plan for ${key} (commit ${sha})\n\n${markdown.slice(0, 900_000)}\n`);
   if (!result.ok) { console.error(result.errors.join('\n')); process.exitCode = 1; }

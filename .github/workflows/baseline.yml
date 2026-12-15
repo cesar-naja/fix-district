@@ -37,5 +37,7 @@ jobs:
         run: npm test
       - name: Run E2E framework unit tests
         run: npm run test:e2e:unit
+      - name: Install Chromium for the Planner fixture
+        run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
       - name: Run workflow helper tests
         run: node --test ".github/scripts/*.test.mjs"

@@ -195,17 +195,48 @@ With `PLAYWRIGHT_PLANNER_ENABLED` set to `true`, the `planner` job
 2. **Start Planner.** If both passed, the PR gets a "ready for approval" comment
    and the run waits on the `planner-approval` environment. One reviewer approves
    (Review deployments) to start it. Nothing model-related runs before that.
-3. **Plan.** The Planner runs against the exact draft commit that passed, with the
-   Jira acceptance criteria and the repo's `playwright-test` MCP server
-   (`.cursor/mcp.json`), using the same disposable Clerk app and Firestore
-   emulator as the regression. It cannot edit files or run shell commands, and
-   the job has no write token, OIDC token, or Jira credentials.
+3. **Plan.** Two jobs on two runners (see "Planner isolation" below). The app runs
+   at the exact draft commit that passed; the credentialed Planner browses it
+   through a run-scoped endpoint with the Jira acceptance criteria. It cannot
+   edit files or run shell commands, and neither job has a write token, OIDC
+   token, or Jira credentials.
 4. **Review.** The PR gets a comment with the tested commit SHA, the coverage
    outcome (**Keep / Revise / Add** per criterion, or **No test changes needed**),
    anything not browser-verified, and a link to the plan artifact. The full plan
    is also in the run summary. A comment marks the plan **stale** if the PR head
    moved. The handoff stops there; the Generator stays manual, and only after a
    human approves the scenarios.
+
+### Planner isolation
+
+- **`app` job (untrusted, no secrets).** Checks out the tested SHA, installs its
+  dependencies, runs the Firestore emulator and the built app with disposable
+  Clerk keys, and a trusted gateway (`.github/scripts/planner-endpoint.mjs`, from
+  the reviewed workflow revision) in front of it.
+- **`plan` job (credentialed, no generated code).** Checks out and installs only
+  the reviewed workflow revision. The Planner prompt, MCP server config
+  (`e2e/planner/remote.playwright.config.ts`), seed and validator come from it.
+  It holds the model key and never starts the app.
+- **What crosses:** HTTP requests from the Planner's browser to the gateway (run
+  token as a host-scoped cookie); responses; the tested SHA and run ID (gateway
+  identity); a list of test file paths at the tested SHA. Nothing flows the
+  other way: no credentials, no files.
+- **Fail closed.** The Planner verifies the endpoint (https tunnel host on the
+  `PLANNER_TUNNEL_HOSTS` allowlist, this run, the tested SHA) before and after
+  Claude. An unreachable endpoint or a SHA mismatch fails the job, and `check`
+  publishes no plan unless the post-run verification passed.
+- **Missing dependency: a tunnel.** GitHub-hosted runners accept no inbound
+  connections, so the `app` job cannot be reached from the `plan` job. The
+  `Open the run-scoped tunnel` step is a stub that fails closed. To enable the
+  live path, add a tunnel to the gateway port (for example a Cloudflare Tunnel
+  or a self-hosted relay), set `PLANNER_ENDPOINT_URL` in that step, and list its
+  host in the `PLANNER_TUNNEL_HOSTS` variable. Also unresolved: signed-in seeds
+  need fixture sessions created in the app job. Until then the seed is the
+  public home page. Leave `PLAYWRIGHT_PLANNER_ENABLED` unset.
+- **Known limit.** The gateway and the generated app share the app runner, so the
+  SHA attestation is made by that job, not proven cryptographically. The Planner
+  job has no credentials the app could use, and the browser only sends the
+  endpoint token to the endpoint host.
 
 The coverage rules live in both Planner definitions
 (`.cursor/agents/playwright-test-planner.md` and

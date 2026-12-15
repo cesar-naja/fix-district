@@ -193,7 +193,10 @@ jobs:
           PR: ${{ needs.draft-pr.outputs.pr }}
         run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/test-comment.md"
 
-  # Keep the live Planner off until the generated app runtime is isolated.
+  # Keep the live Planner off (PLAYWRIGHT_PLANNER_ENABLED stays unset). The
+  # generated app now runs in a separate credential-free job and the Planner in
+  # a trusted one, but the tunnel between them does not exist yet, so a live run
+  # would fail closed. See .github/JIRA-CLAUDE.md "Planner isolation".
   # When enabled and both checks pass, wait for Start Planner approval before
   # drafting a coverage plan for the exact tested commit. The handoff stops
   # for human review. It never changes tests.
@@ -204,6 +207,7 @@ jobs:
     uses: ./.github/workflows/playwright-planner.yml
     permissions:
       contents: read
+      actions: read
       pull-requests: write
     with:
       head_sha: ${{ needs.draft-pr.outputs.head_sha }}
