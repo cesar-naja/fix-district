@@ -179,10 +179,32 @@ for approval before accessing the shared test keys. Review the diff and
 results, make any corrections, and decide when to mark the PR ready and merge it
 yourself. Jira status transitions stay manual.
 
-The Playwright Planner and Generator agents stay a manual handoff for now: run
-them yourself against the draft PR branch when the story needs new browser
-coverage.
+## Playwright Planner handoff
 
+After the baseline and the isolated regression finish, the `planner` job
+(`playwright-planner.yml`) runs:
+
+1. **Gate.** If either check failed, was skipped, or the regression report is
+   empty, the Planner stays blocked and the draft PR gets a "blocked" comment.
+2. **Start Planner.** If both passed, the PR gets a "ready for approval" comment
+   and the run waits on the `planner-approval` environment. One reviewer approves
+   (Review deployments) to start it. Nothing model-related runs before that.
+3. **Plan.** The Planner runs against the exact draft commit that passed, with the
+   Jira acceptance criteria and the repo's `playwright-test` MCP server
+   (`.cursor/mcp.json`), using the same disposable Clerk app and Firestore
+   emulator as the regression. It cannot edit files or run shell commands, and
+   the job has no write token, OIDC token, or Jira credentials.
+4. **Review.** The PR gets a comment with the tested commit SHA, the coverage
+   outcome (**Keep / Revise / Add** per criterion, or **No test changes needed**),
+   anything not browser-verified, and a link to the plan artifact. The full plan
+   is also in the run summary. A comment marks the plan **stale** if the PR head
+   moved. The handoff stops there; the Generator stays manual, and only after a
+   human approves the scenarios.
+
+The coverage rules live in both Planner definitions
+(`.cursor/agents/playwright-test-planner.md` and
+`.github/agents/playwright-test-planner.agent.md`); a test keeps them identical.
+One-time setup: create the `planner-approval` environment with required reviewers.
 Local helper checks: `node --test .github/scripts/jira-claude.test.mjs`.
 
 References: [Claude Code GitHub Actions](https://docs.claude.com/en/docs/claude-code/github-actions),

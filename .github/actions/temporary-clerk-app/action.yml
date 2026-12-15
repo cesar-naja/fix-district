@@ -1,0 +1,53 @@
+name: Temporary Clerk development app
+description: >-
+  Provisions an accountless, disposable Clerk development app and exports its
+  keys as masked E2E_CLERK_* variables for later steps. Shared by the Clerk
+  isolation regression and the Playwright Planner so both use the same isolated
+  test credentials. No repository secrets are involved.
+
+runs:
+  using: composite
+  steps:
+    - name: Provision temporary Clerk credentials
+      shell: bash
+      run: |
+        scratch="$(mktemp -d "$RUNNER_TEMP/clerk-regression.XXXXXXXX")"
+        cd "$scratch"
+        # The CLI can print claim details. Keep its output on the disposable runner.
+        if ! npx -y clerk@4.5.0 init --starter --framework next --pm npm --accountless --no-skills \
+            </dev/null >"$scratch/clerk-init.log" 2>&1; then
+          echo "::error::Clerk CLI could not provision a temporary development app."
+          exit 1
+        fi
+
+        mapfile -d '' env_files < <(find . -maxdepth 2 -name .env.local -type f -print0)
+        if [ "${#env_files[@]}" -ne 1 ]; then
+          echo "::error::Expected one temporary Clerk .env.local from the starter."
+          exit 1
+        fi
+        node --input-type=module - "${env_files[0]}" <<'NODE'
+        import { appendFileSync, readFileSync } from "node:fs";
+        import { parseEnv } from "node:util";
+
+        const {
+          NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: publishableKey = "",
+          CLERK_SECRET_KEY: secretKey = "",
+        } = parseEnv(readFileSync(process.argv[2], "utf8"));
+        if (!/^pk_test_[A-Za-z0-9+/_=-]+$/.test(publishableKey) ||
+            !/^sk_test_[A-Za-z0-9+/_=-]+$/.test(secretKey)) {
+          throw new Error("The starter did not produce Clerk development keys.");
+        }
+        const frontend = Buffer.from(publishableKey.slice(8), "base64").toString("utf8");
+        if (!/^[a-z0-9-]+\.clerk\.accounts\.dev\$$/.test(frontend)) {
+          throw new Error("The temporary Clerk Frontend API hostname is invalid.");
+        }
+        console.log("::add-mask::" + publishableKey);
+        console.log("::add-mask::" + secretKey);
+        appendFileSync(process.env.GITHUB_ENV, [
+          "E2E_CLERK_PUBLISHABLE_KEY=" + publishableKey,
+          "E2E_CLERK_SECRET_KEY=" + secretKey,
+          "E2E_CLERK_FRONTEND_API=" + frontend.slice(0, -1),
+          "",
+        ].join("\n"));
+        console.log("Temporary Clerk development credentials are ready.");
+        NODE

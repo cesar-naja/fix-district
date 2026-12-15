@@ -1,0 +1,253 @@
+name: Playwright Planner handoff
+
+# Called by jira-claude.yml after the draft PR's baseline checks and isolated
+# Playwright regression have finished. The Planner is blocked unless both
+# passed, then waits for one human approval ("Start Planner"), then drafts a
+# coverage plan against the exact commit that passed. It never changes tests.
+on:
+  workflow_call:
+    inputs:
+      head_sha:
+        description: Draft PR commit that passed the baseline checks and regression
+        required: true
+        type: string
+      issue_key:
+        description: Jira issue key
+        required: true
+        type: string
+      pr:
+        description: Draft PR URL
+        required: true
+        type: string
+      baseline_result:
+        description: Result of the baseline job (needs.baseline.result)
+        required: true
+        type: string
+      regression_result:
+        description: Result of the regression job (needs.playwright.result)
+        required: true
+        type: string
+      regression_outcome:
+        description: Outcome of the regression test step (needs.playwright.outputs.outcome)
+        required: false
+        type: string
+        default: ''
+    secrets:
+      JIRA_EMAIL:
+        required: false
+      JIRA_API_TOKEN:
+        required: false
+      ANTHROPIC_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Trusted: default-branch code, no generated code, no model or Jira secrets.
+  gate:
+    name: Planner gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Download the regression report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: jira-playwright-results
+          path: ${{ runner.temp }}/results
+      - name: Decide whether the Planner may start
+        id: gate
+        run: node .github/scripts/playwright-planner.mjs gate
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASELINE_RESULT: ${{ inputs.baseline_result }}
+          REGRESSION_RESULT: ${{ inputs.regression_result }}
+          REGRESSION_OUTCOME: ${{ inputs.regression_outcome }}
+          RESULTS_DIR: ${{ runner.temp }}/results
+      - name: Tell the PR whether the Planner is blocked or awaiting approval
+        run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/planner-gate.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+
+  # The single human approval. Configure the `planner-approval` environment with
+  # required reviewers; this job (and everything after it) waits for them.
+  start:
+    name: Start Planner
+    needs: gate
+    if: ${{ needs.gate.outputs.eligible == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: planner-approval
+    steps:
+      - run: echo "Planner approved for $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
+    env:
+      HEAD_SHA: ${{ inputs.head_sha }}
+
+  # Trusted: reads Jira and the Planner definition from the default branch and
+  # hands the planning job its prompt, tool list and MCP config as an artifact.
+  inputs:
+    name: Prepare Planner inputs
+    needs: start
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Read Jira acceptance criteria and the Planner definition
+        run: |
+          node .github/scripts/playwright-planner.mjs input
+          # Helper copies the planning job runs, so generated code cannot swap them.
+          mkdir -p "$RUNNER_TEMP/planner-input/helper"
+          cp .github/scripts/playwright-planner.mjs .github/scripts/jira-claude.mjs "$RUNNER_TEMP/planner-input/helper/"
+        env:
+          ISSUE_KEY: ${{ inputs.issue_key }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          JIRA_ACCEPTANCE_CRITERIA_FIELD: ${{ vars.JIRA_ACCEPTANCE_CRITERIA_FIELD }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: planner-input
+          path: ${{ runner.temp }}/planner-input/
+          retention-days: 3
+
+  # Runs the exact tested commit with disposable Clerk credentials and the
+  # Firestore emulator (started by the repo's Playwright config). It has no
+  # write token, no OIDC token, and no Jira credentials. The MCP server is
+  # started through `env -u` so the model key never reaches the generated app.
+  plan:
+    name: Draft coverage plan
+    needs: [start, inputs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      claude: ${{ steps.claude.outputs.conclusion || steps.claude.outcome }}
+      artifact_url: ${{ steps.upload.outputs.artifact-url }}
+    env:
+      E2E_SERVER_MODE: build
+      E2E_TRACE: 'off'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+      - name: Confirm the tested commit is checked out
+        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+        env:
+          HEAD_SHA: ${{ inputs.head_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+      - run: npm ci
+      - name: Install Playwright Chromium
+        timeout-minutes: 5
+        run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
+      - name: Provision temporary Clerk credentials
+        timeout-minutes: 5
+        uses: ./.github/actions/temporary-clerk-app
+      - uses: actions/download-artifact@v4
+        with:
+          name: planner-input
+          path: ${{ runner.temp }}/planner-input
+      - name: Load the Planner prompt
+        id: prompt
+        run: node "$RUNNER_TEMP/planner-input/helper/playwright-planner.mjs" prompt
+      - name: Draft the coverage plan with Claude Code
+        id: claude
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # A read-only token keeps the action from minting an app token through OIDC.
+          github_token: ${{ github.token }}
+          prompt: ${{ env.PLANNER_PROMPT }}
+          claude_args: |
+            --permission-mode default
+            --strict-mcp-config
+            --mcp-config ${{ steps.prompt.outputs.mcp_config }}
+            --allowedTools ${{ steps.prompt.outputs.tools }}
+            --max-turns 80
+      - name: Check the plan and that nothing else changed
+        if: ${{ !cancelled() }}
+        run: node "$RUNNER_TEMP/planner-input/helper/playwright-planner.mjs" check
+      - uses: actions/upload-artifact@v4
+        id: upload
+        if: ${{ !cancelled() }}
+        with:
+          name: planner-plan
+          path: ${{ runner.temp }}/planner-output/
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Preserve Claude Code failure status
+        if: steps.claude.outcome != 'success' || steps.claude.outputs.conclusion == 'failure'
+        run: exit 1
+
+  # Trusted: posts the plan location, tested SHA and outcome on the draft PR.
+  report:
+    name: Report Planner result
+    needs: [gate, plan]
+    if: ${{ !cancelled() && needs.gate.outputs.eligible == 'true' && needs.plan.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Download the plan artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: planner-plan
+          path: ${{ runner.temp }}/planner-output
+      - name: Find the current PR head
+        id: current
+        run: echo "sha=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+      - name: Write the PR comment
+        run: node .github/scripts/playwright-planner.mjs comment
+        env:
+          ISSUE_KEY: ${{ inputs.issue_key }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          CURRENT_HEAD_SHA: ${{ steps.current.outputs.sha }}
+          PLANNER_JOB: ${{ needs.plan.result }}
+          CLAUDE_OUTCOME: ${{ needs.plan.outputs.claude }}
+          ARTIFACT_URL: ${{ needs.plan.outputs.artifact_url }}
+      - name: Comment the plan location and outcome on the draft PR
+        run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/planner-comment.md"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}

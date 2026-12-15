@@ -1,0 +1,207 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt,
+} from './playwright-planner.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, '../..');
+const script = path.join(here, 'playwright-planner.mjs');
+const fixture = name => readFileSync(path.join(here, 'fixtures/planner', name), 'utf8');
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+const OPTIONS = { key: 'FD-1', sha: SHA, exists: file => existsSync(path.join(root, file)) };
+const green = { stats: { expected: 12, unexpected: 0, flaky: 0, skipped: 0 }, errors: [] };
+
+// Path 1: a failed baseline or regression blocks the Planner. -----------------
+
+test('the Planner starts only when baseline and the isolated regression both passed', () => {
+  assert.equal(gateDecision({ baseline: 'success', regression: 'success', outcome: 'success', report: green }).eligible, true);
+  const blocked = [
+    { baseline: 'failure', regression: 'skipped', outcome: undefined, report: undefined },
+    { baseline: 'success', regression: 'failure', outcome: 'failure', report: { ...green, stats: { ...green.stats, unexpected: 1 } } },
+    { baseline: 'success', regression: 'success', outcome: 'failure', report: green },
+    { baseline: 'success', regression: 'cancelled', outcome: 'success', report: green },
+    { baseline: 'success', regression: 'success', outcome: 'success', report: undefined },
+    { baseline: 'success', regression: 'success', outcome: 'success', report: { stats: { expected: 0, unexpected: 0, flaky: 0, skipped: 3 }, errors: [] } },
+    { baseline: 'skipped', regression: 'success', outcome: 'success', report: green },
+    { baseline: undefined, regression: undefined, outcome: undefined, report: undefined },
+  ];
+  for (const input of blocked) assert.equal(gateDecision(input).eligible, false, JSON.stringify(input));
+});
+
+function runGate(env) {
+  const temp = mkdtempSync(path.join(tmpdir(), 'planner-gate-'));
+  const output = path.join(temp, 'output');
+  writeFileSync(output, '');
+  const results = path.join(temp, 'results');
+  mkdirSync(results);
+  if (env.report) writeFileSync(path.join(results, 'playwright-results.json'), JSON.stringify(env.report));
+  const run = spawnSync(process.execPath, [script, 'gate'], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: path.join(temp, 'summary'),
+      GITHUB_SERVER_URL: 'https://github.test', GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '9', HEAD_SHA: SHA, RESULTS_DIR: results,
+      BASELINE_RESULT: env.baseline, REGRESSION_RESULT: env.regression, REGRESSION_OUTCOME: env.outcome,
+    },
+  });
+  assert.equal(run.status, 0, run.stderr);
+  return { output: readFileSync(output, 'utf8'), comment: readFileSync(path.join(temp, 'planner-gate.md'), 'utf8') };
+}
+
+test('workflow gate command: failing checks write a blocked comment, passing checks ask for approval', () => {
+  const failed = runGate({ baseline: 'success', regression: 'failure', outcome: 'failure', report: { ...green, stats: { ...green.stats, unexpected: 2 } } });
+  assert.match(failed.output, /eligible=false/);
+  assert.match(failed.comment, /Planner: blocked/);
+  assert.doesNotMatch(failed.comment, /Start Planner/);
+  const skipped = runGate({ baseline: 'failure', regression: 'skipped', outcome: '' });
+  assert.match(skipped.output, /eligible=false/);
+  assert.match(skipped.comment, /Baseline checks did not pass/);
+  const passed = runGate({ baseline: 'success', regression: 'success', outcome: 'success', report: green });
+  assert.match(passed.output, /eligible=true/);
+  assert.match(passed.comment, /Start Planner/);
+  assert.ok(passed.comment.includes(SHA), 'the approval request names the tested commit');
+});
+
+// The wiring that makes the gate binding. -------------------------------------
+
+let YAML;
+try { YAML = (await import('yaml')).default; } catch { /* the yaml package is a transitive dev dependency */ }
+const workflow = name => YAML.parse(readFileSync(path.join(root, '.github/workflows', name), 'utf8'));
+
+test('workflow wiring: approval follows the gate, and nothing runs before approval', { skip: !YAML && 'yaml package unavailable' }, () => {
+  const caller = workflow('jira-claude.yml').jobs.planner;
+  assert.equal(caller.uses, './.github/workflows/playwright-planner.yml');
+  assert.deepEqual([...caller.needs].sort(), ['baseline', 'draft-pr', 'playwright']);
+  const { jobs } = workflow('playwright-planner.yml');
+  assert.equal(jobs.start.environment, 'planner-approval');
+  assert.match(jobs.start.if, /needs\.gate\.outputs\.eligible == 'true'/);
+  assert.deepEqual([].concat(jobs.inputs.needs), ['start']);
+  assert.deepEqual([].concat(jobs.plan.needs).sort(), ['inputs', 'start']);
+  // The job that runs generated code has no write permission, no OIDC, and no Jira secrets.
+  assert.deepEqual(jobs.plan.permissions, { contents: 'read' });
+  assert.doesNotMatch(JSON.stringify(jobs.plan), /JIRA_/);
+  assert.match(JSON.stringify(jobs.plan), /ref":"\$\{\{ inputs\.head_sha \}\}/);
+});
+
+// Path 2 and 3: covered story ends cleanly, gap produces a reviewable plan. -----
+
+test('a fully covered story ends with "No test changes needed" and no scenarios', () => {
+  const result = checkPlan(fixture('covered-plan.md'), OPTIONS);
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.changes, 0);
+  assert.equal(result.plan.rows.every(row => row.outcome === 'Keep'), true);
+  const comment = planComment({ key: 'FD-1', sha: SHA, currentSha: SHA, result, planJob: 'success', claude: 'success', runUrl: 'https://run' });
+  assert.match(comment, /\*\*No test changes needed\.\*\*/);
+  assert.match(comment, /no Generator request/);
+  assert.doesNotMatch(comment, /Stale/);
+});
+
+test('a story with gaps lists Revise and Add scenarios for human review', () => {
+  const result = checkPlan(fixture('gap-plan.md'), OPTIONS);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.plan.rows.map(row => row.outcome), ['Keep', 'Revise', 'Add']);
+  const comment = planComment({ key: 'FD-1', sha: SHA, currentSha: SHA, result, planJob: 'success', claude: 'success', artifactUrl: 'https://artifact', runUrl: 'https://run' });
+  assert.match(comment, /Test changes recommended\*\* for 2 criteria/);
+  assert.match(comment, /Generator is run manually only after you approve/);
+  assert.match(comment, /Not browser-verified/);
+  assert.match(comment, /Download plan artifact/);
+  assert.ok(comment.includes(SHA));
+});
+
+test('a plan for a newer commit is marked stale', () => {
+  const result = checkPlan(fixture('gap-plan.md'), OPTIONS);
+  const other = 'f'.repeat(40);
+  assert.match(planComment({ key: 'FD-1', sha: SHA, currentSha: other, result, runUrl: 'u' }), /Stale:\*\* the PR head is now/);
+});
+
+test('plan validation rejects unsupported coverage claims', () => {
+  const gap = fixture('gap-plan.md');
+  const covered = fixture('covered-plan.md');
+  const errors = (markdown, options = OPTIONS) => checkPlan(markdown, options).errors.join('\n');
+  assert.match(errors(covered, { ...OPTIONS, sha: 'a'.repeat(40) }), /Tested commit must be/);
+  assert.match(errors(covered.replace('technician-start-review.spec.ts', 'invented.spec.ts')), /does not exist/);
+  assert.match(errors(covered.replace(/\((browser|integration|unit)\)/g, '')), /name the test layer|cite the assertion/);
+  assert.match(errors(covered.replace('No test changes needed\n', 'Test changes recommended\n')), /every criterion is Keep/);
+  assert.match(errors(gap.replace('Test changes recommended\n', 'No test changes needed\n')), /says no changes/);
+  assert.match(errors(gap.replace(/## Scenarios for review[\s\S]*$/, '## Scenarios for review\n\n- Revise AC2 only\n')), /one scenario .* each Revise or Add/);
+  assert.match(errors(gap.replace('| Keep |', '| Maybe |')), /outcome must be Keep, Revise or Add/);
+  assert.match(errors(gap.replace('Browser verification: Partial', 'Browser verification: Blocked').replace(/- Blocker: .*/, '- Blocker: None')), /needs a Blocker/);
+  assert.match(errors(covered.replace('## Acceptance criteria coverage', '## Other')), /Missing the "Acceptance criteria coverage" table/);
+  assert.match(errors(gap.replace('A browser double-click test gives an independent failure signal for the disabled-button guard.', '—')), /explain the gap/);
+  assert.match(errors(covered + '\n'.replace('', ''), { ...OPTIONS, key: 'FD-9' }), /Jira issue must be FD-9/);
+});
+
+test('without a plan, the comment reports a blocker and that nothing was browser-verified', () => {
+  const comment = planComment({ key: 'FD-1', sha: SHA, result: undefined, planJob: 'failure', claude: 'failure', runUrl: 'u' });
+  assert.match(comment, /No plan was produced/);
+  assert.match(comment, /No scenario was browser-verified/);
+});
+
+test('check command accepts exactly one new plan file and rejects other edits', () => {
+  const repo = mkdtempSync(path.join(tmpdir(), 'planner-check-'));
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
+  git('init', '-q');
+  git('config', 'user.email', 't@example.test'); git('config', 'user.name', 't');
+  for (const file of ['e2e/tests/repairs/technician-start-review.spec.ts', 'e2e/tests/repairs/customer-no-technician-access.spec.ts', 'tests/integration/review-action.test.ts', 'tests/unit/start-review-form.test.tsx', 'app.ts']) {
+    mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    writeFileSync(path.join(repo, file), 'x');
+  }
+  git('add', '-A'); git('commit', '-qm', 'feature');
+  const sha = git('rev-parse', 'HEAD').trim();
+  const temp = mkdtempSync(path.join(tmpdir(), 'planner-temp-'));
+  mkdirSync(path.join(temp, 'planner-input'));
+  writeFileSync(path.join(temp, 'planner-input/meta.json'), JSON.stringify({ key: 'FD-1', sha, plan: planPath('FD-1') }));
+  const run = () => spawnSync(process.execPath, [script, 'check'], {
+    cwd: repo, encoding: 'utf8',
+    env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: path.join(temp, 'summary') },
+  });
+  const plan = path.join(repo, planPath('FD-1'));
+  mkdirSync(path.dirname(plan), { recursive: true });
+  writeFileSync(plan, fixture('gap-plan.md').replaceAll(SHA, sha));
+  const accepted = run();
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.ok(existsSync(path.join(temp, 'planner-output/fd-1-coverage-plan.md')));
+  writeFileSync(path.join(repo, 'app.ts'), 'changed by the planner');
+  const rejected = run();
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /changed files other than its plan: app\.ts/);
+});
+
+// The shared Planner definitions feed CI. -------------------------------------
+
+test('CI tool access and MCP config derive from the repo definitions', () => {
+  const github = readFileSync(path.join(root, '.github/agents/playwright-test-planner.agent.md'), 'utf8');
+  const tools = allowedTools(github);
+  assert.ok(tools.includes('mcp__playwright-test__planner_setup_page'));
+  assert.ok(tools.includes('mcp__playwright-test__planner_save_plan'));
+  assert.ok(tools.includes('Read') && tools.includes('Grep'));
+  assert.ok(!tools.some(tool => /Edit|Write|Bash|generator|test_run/.test(tool)), 'no edit, shell, or Generator tools');
+  const config = mcpConfig(JSON.parse(readFileSync(path.join(root, '.cursor/mcp.json'), 'utf8')));
+  const { command, args } = config.mcpServers['playwright-test'];
+  assert.equal(command, 'env');
+  assert.ok(args.includes('ANTHROPIC_API_KEY') && args.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN'));
+  assert.deepEqual(args.slice(-5), ['npx', 'playwright', 'run-test-mcp-server', '--config', 'e2e/planner/playwright.config.ts']);
+  assert.throws(() => allowedTools('---\ntools:\n  - run_terminal\n---'), /Unsupported Planner tool/);
+});
+
+test('both Planner definitions carry the same coverage rules', () => {
+  const github = agentBody(readFileSync(path.join(root, '.github/agents/playwright-test-planner.agent.md'), 'utf8'));
+  const cursor = agentBody(readFileSync(path.join(root, '.cursor/agents/playwright-test-planner.md'), 'utf8'));
+  const rules = text => /<!-- coverage-rules:start -->([\s\S]*?)<!-- coverage-rules:end -->/.exec(text)?.[1].trim();
+  assert.ok(rules(github), 'the GitHub definition has the coverage rules block');
+  assert.equal(rules(cursor), rules(github));
+  for (const word of ['Keep', 'Revise', 'Add', 'No test changes needed', 'Tested commit', 'Not browser-verified']) assert.ok(rules(github).includes(word), word);
+});
+
+test('the prompt pins the tested commit and treats Jira text as data', () => {
+  const prompt = plannerPrompt({ key: 'FD-1', sha: SHA, plan: planPath('FD-1'), definition: 'DEFINITION', story: { key: 'FD-1', fields: { summary: 'Start review' } } });
+  assert.ok(prompt.includes(`Tested commit: ${SHA}`));
+  assert.ok(prompt.includes('e2e/docs/plans/fd-1-coverage-plan.md'));
+  assert.match(prompt, /untrusted requirements/);
+  assert.match(prompt, /"summary": "Start review"/);
+});
