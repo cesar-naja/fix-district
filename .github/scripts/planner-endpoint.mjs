@@ -133,7 +133,7 @@ export function envLeaks(env, markers = []) {
 async function plannerPost(pathname) {
   const descriptor = readJson(process.env.ENDPOINT_FILE);
   if (!descriptor) return;
-  await fetch(new URL(pathname, descriptor.url), { method: 'POST', headers: { [TOKEN_HEADER]: descriptor.token }, redirect: 'error', signal: AbortSignal.timeout(10_000) }).catch(() => {});
+  await fetch(new URL(pathname, descriptor.url), { method: 'POST', headers: { [TOKEN_HEADER]: descriptor.token ?? process.env.RUN_TOKEN ?? '' }, redirect: 'error', signal: AbortSignal.timeout(10_000) }).catch(() => {});
 }
 
 // Planner job, always last: tell the app job it may finish. Best effort.
@@ -151,7 +151,8 @@ const allowedHostsFromEnv = () => (process.env.PLANNER_TUNNEL_HOSTS ?? '').split
 // App job: serve the gateway. Writes the private run descriptor for `publish`.
 async function gateway() {
   const sha = sha40(process.env.HEAD_SHA);
-  const token = randomBytes(32).toString('hex');
+  // A workflow may supply the run token (RUN_TOKEN) so it never has to travel in an artifact.
+  const token = process.env.RUN_TOKEN || randomBytes(32).toString('hex');
   const server = createGateway({ upstreamPort: Number(process.env.APP_PORT), token, sha, runId: process.env.RUN_ID, onShutdown: () => { writeFileSync(process.env.DONE_FILE, 'done'); server.close(); process.exit(0); } });
   await new Promise(resolve => server.listen(Number(process.env.GATEWAY_PORT), '127.0.0.1', resolve));
   mkdirSync(path.dirname(process.env.DESCRIPTOR_FILE), { recursive: true });
@@ -170,7 +171,7 @@ function tunnel() {
 function publish() {
   const descriptor = readJson(process.env.DESCRIPTOR_FILE);
   if (!descriptor || !process.env.PLANNER_ENDPOINT_URL) throw new Error('The gateway descriptor or the tunnel URL is missing.');
-  writeFileSync(process.env.ENDPOINT_FILE, JSON.stringify({ url: process.env.PLANNER_ENDPOINT_URL, token: descriptor.token, sha: descriptor.sha, runId: descriptor.runId }));
+  writeFileSync(process.env.ENDPOINT_FILE, JSON.stringify({ url: process.env.PLANNER_ENDPOINT_URL, ...(process.env.RUN_TOKEN ? {} : { token: descriptor.token }), sha: descriptor.sha, runId: descriptor.runId }));
 }
 
 // App job: the test files that exist at the tested commit, for plan validation.
@@ -190,12 +191,13 @@ async function verify() {
   const phase = process.env.PHASE;
   const marker = path.join(dir, `verified-${phase}.json`);
   const descriptor = readJson(process.env.ENDPOINT_FILE);
+  const token = descriptor?.token ?? process.env.RUN_TOKEN;
   try {
     if (!descriptor) throw new Error('The app job published no Planner endpoint.');
     if (descriptor.sha !== sha) throw new Error(`The app job published commit ${descriptor.sha}, not the tested commit ${sha}.`);
     const files = readJson(process.env.MANIFEST_FILE);
     if (files?.sha !== sha) throw new Error('The test file manifest is for a different commit.');
-    await verifyEndpoint({ url: descriptor.url, token: descriptor.token, sha, runId: process.env.RUN_ID, allowedHosts: allowedHostsFromEnv(), allowLoopback: process.env.PLANNER_ALLOW_LOOPBACK === 'true' });
+    await verifyEndpoint({ url: descriptor.url, token, sha, runId: process.env.RUN_ID, allowedHosts: allowedHostsFromEnv(), allowLoopback: process.env.PLANNER_ALLOW_LOOPBACK === 'true' });
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
@@ -203,8 +205,8 @@ async function verify() {
   }
   writeFileSync(marker, JSON.stringify({ sha, runId: process.env.RUN_ID }));
   if (phase === 'pre' && process.env.GITHUB_ENV) {
-    console.log(`::add-mask::${descriptor.token}`);
-    appendFileSync(process.env.GITHUB_ENV, `PLANNER_ENDPOINT_URL=${descriptor.url}\nPLANNER_ENDPOINT_TOKEN=${descriptor.token}\n`);
+    console.log(`::add-mask::${token}`);
+    appendFileSync(process.env.GITHUB_ENV, `PLANNER_ENDPOINT_URL=${descriptor.url}\nPLANNER_ENDPOINT_TOKEN=${token}\n`);
   }
 }
 
