@@ -6,13 +6,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  acceptanceCriteria, agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt,
+  acceptanceCriteria, agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt, remoteMcpConfig,
 } from './playwright-planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
 const script = path.join(here, 'playwright-planner.mjs');
-const fixture = name => readFileSync(path.join(here, 'fixtures/planner', name), 'utf8');
+const fixture = name => readFileSync(path.join(here, 'fixtures/planner', name), 'utf8').replaceAll('\r\n', '\n');
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const OPTIONS = { key: 'FD-1', sha: SHA, exists: file => existsSync(path.join(root, file)) };
 const green = { stats: { expected: 12, unexpected: 0, flaky: 0, skipped: 0 }, errors: [] };
@@ -88,9 +88,30 @@ test('workflow wiring: approval follows the gate, and nothing runs before approv
   assert.deepEqual([].concat(jobs.inputs.needs), ['start']);
   assert.deepEqual([].concat(jobs.plan.needs).sort(), ['inputs', 'start']);
   // The job that runs generated code has no write permission, no OIDC, and no Jira secrets.
-  assert.deepEqual(jobs.plan.permissions, { contents: 'read' });
+  assert.deepEqual(jobs.plan.permissions, { contents: 'read', actions: 'read' });
+  assert.equal(caller.permissions.actions, jobs.plan.permissions.actions);
+  for (const job of [jobs.app, jobs.plan]) {
+    assert.doesNotMatch(JSON.stringify(job.env), /\brunner\./);
+  }
   assert.doesNotMatch(JSON.stringify(jobs.plan), /JIRA_/);
-  assert.match(JSON.stringify(jobs.plan), /ref":"\$\{\{ inputs\.head_sha \}\}/);
+  // Isolation: the credentialed job never checks out or installs the generated commit...
+  const plan = JSON.stringify(jobs.plan);
+  assert.doesNotMatch(plan, /"ref":"\$\{\{ inputs\.head_sha \}\}/);
+  assert.match(plan, /"ref":"\$\{\{ github\.sha \}\}/);
+  assert.doesNotMatch(plan, /temporary-clerk-app|emulators|next (build|start)|E2E_CLERK/);
+  // ...and the job that runs the generated app holds no secret and no write or OIDC permission.
+  assert.deepEqual(jobs.app.permissions, { contents: 'read' });
+  assert.doesNotMatch(JSON.stringify(jobs.app), /secrets\.|ANTHROPIC|claude-code-action|github\.token|id-token/);
+  assert.match(JSON.stringify(jobs.app), /"ref":"\$\{\{ inputs\.head_sha \}\}/);
+  assert.deepEqual([].concat(jobs.app.needs), ['start']);
+  assert.ok(![].concat(jobs.plan.needs).includes('app'), 'plan runs beside the app, not after it');
+  const order = jobs.plan.steps.map(step => step.name ?? '');
+  const at = name => order.findIndex(step => step.includes(name));
+  assert.ok(at('Verify the endpoint') > -1 && at('Verify the endpoint') < at('Draft the coverage plan'));
+  assert.ok(at('Re-verify') > at('Draft the coverage plan') && at('Re-verify') < at('Check the plan'));
+  assert.match(JSON.stringify(jobs.app.steps), /planner-endpoint\.mjs tunnel/);
+  // The live path stays disabled by default.
+  assert.match(workflow('jira-claude.yml').jobs.planner.if, /vars\.PLAYWRIGHT_PLANNER_ENABLED == 'true'/);
 });
 
 test('smoke workflow: fixture-only, scoped to same-repo PR #9, uses the real gate and approval job', { skip: !YAML && 'yaml package unavailable' }, async () => {
@@ -263,6 +284,13 @@ test('check command accepts exactly one new plan file and rejects other edits', 
   const temp = mkdtempSync(path.join(tmpdir(), 'planner-temp-'));
   mkdirSync(path.join(temp, 'planner-input'));
   writeFileSync(path.join(temp, 'planner-input/meta.json'), JSON.stringify({ key: 'FD-1', sha, plan: planPath('FD-1') }));
+  // The tested commit is not checked out here (this is the trusted checkout): its
+  // files come from the app job's manifest, and the post-run endpoint check from a marker.
+  const files = git('ls-files', 'e2e/tests', 'tests').split('\n').filter(Boolean);
+  mkdirSync(path.join(temp, 'planner-endpoint'));
+  writeFileSync(path.join(temp, 'planner-endpoint/manifest.json'), JSON.stringify({ sha, files }));
+  mkdirSync(path.join(temp, 'planner-verify'));
+  const marker = path.join(temp, 'planner-verify/verified-post.json');
   const run = () => spawnSync(process.execPath, [script, 'check'], {
     cwd: repo, encoding: 'utf8',
     env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: path.join(temp, 'summary') },
@@ -270,6 +298,14 @@ test('check command accepts exactly one new plan file and rejects other edits', 
   const plan = path.join(repo, planPath('FD-1'));
   mkdirSync(path.dirname(plan), { recursive: true });
   writeFileSync(plan, fixture('gap-plan.md').replaceAll(SHA, sha));
+  // No post-run endpoint verification (endpoint gone) or one for another commit: no plan is published.
+  const unverified = run();
+  assert.equal(unverified.status, 1);
+  assert.match(unverified.stderr, /not re-verified at the tested commit/);
+  writeFileSync(marker, JSON.stringify({ sha: 'f'.repeat(40) }));
+  assert.equal(run().status, 1);
+  assert.ok(!existsSync(path.join(temp, 'planner-output/fd-1-coverage-plan.md')));
+  writeFileSync(marker, JSON.stringify({ sha }));
   const accepted = run();
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.ok(existsSync(path.join(temp, 'planner-output/fd-1-coverage-plan.md')));
@@ -293,6 +329,11 @@ test('CI tool access and MCP config derive from the repo definitions', () => {
   assert.equal(command, 'env');
   assert.ok(args.includes('ANTHROPIC_API_KEY') && args.includes('ACTIONS_ID_TOKEN_REQUEST_TOKEN'));
   assert.deepEqual(args.slice(-5), ['npx', 'playwright', 'run-test-mcp-server', '--config', 'e2e/planner/playwright.config.ts']);
+  // The credentialed Planner uses the trusted remote config, not the repo's app-starting one.
+  const remote = remoteMcpConfig().mcpServers['playwright-test'];
+  assert.deepEqual(remote.args.slice(-5), ['npx', 'playwright', 'run-test-mcp-server', '--config', 'e2e/planner/remote.playwright.config.ts']);
+  for (const name of ['ANTHROPIC_API_KEY', 'JIRA_API_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']) assert.ok(remote.args.includes(name), name);
+  assert.ok(existsSync(path.join(root, 'e2e/planner/remote.playwright.config.ts')));
   assert.throws(() => allowedTools('---\ntools:\n  - run_terminal\n---'), /Unsupported Planner tool/);
 });
 

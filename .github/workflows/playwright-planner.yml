@@ -129,32 +129,44 @@ jobs:
           path: ${{ runner.temp }}/planner-input/
           retention-days: 3
 
-  # Runs the exact tested commit with disposable Clerk credentials and the
-  # Firestore emulator (started by the repo's Playwright config). It has no
-  # write token, no OIDC token, and no Jira credentials. The MCP server is
-  # started through `env -u` so the model key never reaches the generated app.
-  plan:
-    name: Draft coverage plan
-    needs: [start, inputs]
+  # UNTRUSTED, NO CREDENTIALS. Runs the generated app at the exact tested commit
+  # with the Firestore emulator and disposable Clerk keys, behind the run-scoped
+  # gateway. It has no secrets, no write token and no OIDC token, and it is a
+  # different runner from the job that holds the model key. Only the gateway
+  # (trusted script, from the reviewed workflow revision) is exposed.
+  app:
+    name: Isolated app at the tested commit
+    needs: start
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
-    outputs:
-      claude: ${{ steps.claude.outputs.conclusion || steps.claude.outcome }}
-      artifact_url: ${{ steps.upload.outputs.artifact-url }}
     env:
-      E2E_SERVER_MODE: build
-      E2E_TRACE: 'off'
+      APP_PORT: '3100'
+      GATEWAY_PORT: '3101'
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      HEAD_SHA: ${{ inputs.head_sha }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Set app runner paths
+        run: |
+          {
+            printf 'DESCRIPTOR_FILE=%s\n' "$RUNNER_TEMP/planner-private/descriptor.json"
+            printf 'DONE_FILE=%s\n' "$RUNNER_TEMP/planner-private/done"
+            printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/planner-public/endpoint.json"
+            printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/planner-public/manifest.json"
+          } >> "$GITHUB_ENV"
+      - name: Check out the reviewed workflow revision (trusted helpers)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - name: Check out the tested commit (generated code)
+        uses: actions/checkout@v4
         with:
           ref: ${{ inputs.head_sha }}
+          path: app
           persist-credentials: false
-      - name: Confirm the tested commit is checked out
-        run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
-        env:
-          HEAD_SHA: ${{ inputs.head_sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
@@ -162,17 +174,113 @@ jobs:
         with:
           distribution: temurin
           java-version: '21.0.13.1+2'
+      - name: Record the tested commit's test files
+        working-directory: app
+        run: |
+          mkdir -p "$RUNNER_TEMP/planner-public" "$RUNNER_TEMP/planner-private"
+          node "$GITHUB_WORKSPACE/trusted/.github/scripts/planner-endpoint.mjs" manifest
+      - run: npm ci
+        working-directory: app
+      - name: Provision temporary Clerk credentials
+        timeout-minutes: 5
+        uses: ./trusted/.github/actions/temporary-clerk-app
+      - name: Start the Firestore emulator and the app
+        working-directory: app
+        run: |
+          nohup npm run emulators -w @fix-district/e2e > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          # Build and start with the same isolated environment and output directory.
+          app_env=(
+            "PATH=$PATH" "HOME=$HOME" NODE_ENV=production
+            NEXT_DIST_DIR=.next-e2e FIRESTORE_EMULATOR_HOST=127.0.0.1:8086
+            FIREBASE_PROJECT_ID=demo-fix-district-e2e NEXT_PUBLIC_FIREBASE_PROJECT_ID=demo-fix-district-e2e
+            "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=$E2E_CLERK_PUBLISHABLE_KEY" "CLERK_SECRET_KEY=$E2E_CLERK_SECRET_KEY"
+            NEXT_PUBLIC_CLERK_SIGN_IN_URL=/sign-in NEXT_PUBLIC_CLERK_SIGN_UP_URL=/sign-up
+            NEXT_PUBLIC_CLERK_SIGN_IN_FALLBACK_REDIRECT_URL=/ NEXT_PUBLIC_CLERK_SIGN_UP_FALLBACK_REDIRECT_URL=/
+          )
+          env -i "${app_env[@]}" npx next build
+          env -i "${app_env[@]}" nohup npx next start -p "$APP_PORT" > "$RUNNER_TEMP/app.log" 2>&1 &
+          timeout 120 bash -c 'until curl -fs "http://127.0.0.1:$APP_PORT/" >/dev/null; do sleep 2; done'
+      - name: Start the run-scoped gateway (trusted script)
+        run: nohup node trusted/.github/scripts/planner-endpoint.mjs gateway > "$RUNNER_TEMP/gateway.log" 2>&1 &
+      - name: Wait for the gateway
+        run: timeout 30 bash -c 'until test -s "$DESCRIPTOR_FILE"; do sleep 1; done'
+      # The repository has no tunnel between two GitHub-hosted runners, so this
+      # step fails closed. It is where a run-scoped tunnel to GATEWAY_PORT goes;
+      # it must export PLANNER_ENDPOINT_URL to $GITHUB_ENV. See .github/JIRA-CLAUDE.md.
+      - name: Open the run-scoped tunnel
+        run: node trusted/.github/scripts/planner-endpoint.mjs tunnel
+      - name: Publish the endpoint descriptor
+        run: node trusted/.github/scripts/planner-endpoint.mjs publish
+      - uses: actions/upload-artifact@v4
+        with:
+          name: planner-endpoint
+          path: |
+            ${{ runner.temp }}/planner-public/endpoint.json
+            ${{ runner.temp }}/planner-public/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Keep the app up until the Planner finishes
+        run: node trusted/.github/scripts/planner-endpoint.mjs hold
+
+  # CREDENTIALED, NO GENERATED CODE. Checks out and installs only the reviewed
+  # workflow revision. The Planner instructions, MCP config, seeds and validator
+  # all come from it. The app is a different runner, reached through the endpoint.
+  plan:
+    name: Draft coverage plan
+    needs: [start, inputs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      # Read-only: lets the job fetch the app job's endpoint artifact.
+      actions: read
+    outputs:
+      claude: ${{ steps.claude.outputs.conclusion || steps.claude.outcome }}
+      artifact_url: ${{ steps.upload.outputs.artifact-url }}
+    env:
+      HEAD_SHA: ${{ inputs.head_sha }}
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      PLANNER_TUNNEL_HOSTS: ${{ vars.PLANNER_TUNNEL_HOSTS }}
+    steps:
+      - name: Set Planner runner paths
+        run: |
+          {
+            printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/endpoint.json"
+            printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/manifest.json"
+          } >> "$GITHUB_ENV"
+      # The reviewed revision of this workflow, never the generated branch.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
       - run: npm ci
       - name: Install Playwright Chromium
         timeout-minutes: 5
         run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
-      - name: Provision temporary Clerk credentials
-        timeout-minutes: 5
-        uses: ./.github/actions/temporary-clerk-app
       - uses: actions/download-artifact@v4
         with:
           name: planner-input
           path: ${{ runner.temp }}/planner-input
+      - name: Wait for the isolated app's endpoint
+        timeout-minutes: 20
+        run: |
+          for _ in $(seq 1 120); do
+            if gh run download "$GITHUB_RUN_ID" -n planner-endpoint -D "$RUNNER_TEMP/planner-endpoint" 2>/dev/null; then exit 0; fi
+            state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '[.jobs[] | select(.name | contains("Isolated app")) | .conclusion // "pending"] | first')"
+            case "$state" in failure|cancelled|skipped) echo "The isolated app job ended with $state; no endpoint exists." >&2; exit 1;; esac
+            sleep 10
+          done
+          echo 'Timed out waiting for the isolated app endpoint.' >&2
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Verify the endpoint is this run's app at the tested commit
+        run: node .github/scripts/planner-endpoint.mjs verify
+        env:
+          PHASE: pre
       - name: Load the Planner prompt
         id: prompt
         run: node "$RUNNER_TEMP/planner-input/helper/playwright-planner.mjs" prompt
@@ -191,9 +299,17 @@ jobs:
             --mcp-config ${{ steps.prompt.outputs.mcp_config }}
             --allowedTools ${{ steps.prompt.outputs.tools }}
             --max-turns 80
-      - name: Check the plan and that nothing else changed
+      - name: Re-verify the endpoint still serves the tested commit
+        if: ${{ !cancelled() }}
+        run: node .github/scripts/planner-endpoint.mjs verify
+        env:
+          PHASE: post
+      - name: Check the plan against the tested commit and every criterion
         if: ${{ !cancelled() }}
         run: node "$RUNNER_TEMP/planner-input/helper/playwright-planner.mjs" check
+      - name: Release the isolated app
+        if: ${{ always() }}
+        run: node .github/scripts/planner-endpoint.mjs shutdown
       - uses: actions/upload-artifact@v4
         id: upload
         if: ${{ !cancelled() }}
@@ -205,7 +321,6 @@ jobs:
       - name: Preserve Claude Code failure status
         if: steps.claude.outcome != 'success' || steps.claude.outputs.conclusion == 'failure'
         run: exit 1
-
   # Trusted: posts the plan location, tested SHA and outcome on the draft PR.
   report:
     name: Report Planner result
