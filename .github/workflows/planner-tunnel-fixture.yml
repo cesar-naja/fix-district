@@ -124,8 +124,26 @@ jobs:
         id: tunnel
         timeout-minutes: 4
         run: |
+          compare_dns() {
+            local hostname="$1" addresses answer summary
+            echo "DNS comparison for $hostname while cloudflared is still running."
+            if addresses="$(timeout 3 getent ahostsv4 "$hostname" | awk '!seen[$1]++ {print $1}')" && [ -n "$addresses" ]; then
+              printf 'Runner resolver IPv4 addresses:\n%s\n' "$addresses"
+            else
+              echo 'Runner resolver returned no IPv4 addresses or timed out.'
+            fi
+            if answer="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 4 \
+                --get --data-urlencode "name=$hostname" --data-urlencode 'type=A' https://dns.google/resolve)" &&
+                summary="$(jq --exit-status --raw-output \
+                  'select(.Status | type == "number") | "status=\(.Status), IPv4 addresses=\([.Answer[]? | select(.type == 1) | .data] | join(", "))"' <<< "$answer")"; then
+              echo "Google Public DNS: $summary"
+            else
+              echo 'Google Public DNS lookup failed or returned an invalid response.'
+            fi
+          }
+
           open_tunnel() {
-            local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code deadline
+            local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code curl_exit deadline
             local readiness_seconds=75 probe=0
             env -u RUN_TOKEN nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate \
               --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$prefix.log" > /dev/null 2>"$prefix.stderr" &
@@ -149,6 +167,7 @@ jobs:
             deadline=$((SECONDS + readiness_seconds))
             while (( SECONDS < deadline )); do
               probe=$((probe + 1))
+              curl_exit=0
               if ! kill -0 "$connector_pid" 2>/dev/null; then
                 exit_code=0
                 wait "$connector_pid" || exit_code=$?
@@ -172,10 +191,14 @@ jobs:
                   echo "Tunnel startup $startup, probe $probe: HTTP $status."
                 fi
               else
-                echo "Tunnel startup $startup, probe $probe: curl exited with code $?."
+                curl_exit=$?
+                echo "Tunnel startup $startup, probe $probe: curl exited with code $curl_exit."
               fi
               sleep 2
             done
+            if [ "$curl_exit" = 6 ] && kill -0 "$connector_pid" 2>/dev/null; then
+              compare_dns "${url#https://}"
+            fi
             echo "Tunnel startup $startup: the tunnel did not serve the expected gateway identity within $readiness_seconds seconds." >&2
             return 1
           }

@@ -156,6 +156,9 @@ test('fixture workflow: no secrets, token only via job output, bounded waits, al
   assert.match(jobs.app.steps[tunnel].run, /readiness_seconds=75/);
   assert.match(jobs.app.steps[tunnel].run, /deadline=\$\(\(SECONDS \+ readiness_seconds\)\)[\s\S]*while \(\( SECONDS < deadline \)\)/);
   assert.match(jobs.app.steps[tunnel].run, /for startup in 1 2; do/);
+  assert.match(jobs.app.steps[tunnel].run, /timeout 3 getent ahostsv4 "\$hostname"/);
+  assert.match(jobs.app.steps[tunnel].run, /--max-time 4[\s\S]*https:\/\/dns\.google\/resolve/);
+  assert.match(jobs.app.steps[tunnel].run, /\[ "\$curl_exit" = 6 \] && kill -0 "\$connector_pid"[\s\S]*compare_dns "\$\{url#https:\/\/\}"/);
   assert.match(jobs.app.steps[tunnel].run, /2>"\$prefix\.stderr"/);
   assert.match(jobs.app.steps[tunnel].run, /kill -0 "\$connector_pid"[\s\S]*exited with code \$exit_code before reporting a URL/);
   assert.match(jobs.app.steps[tunnel].run, /wait "\$connector_pid" 2>\/dev\/null \|\| true[\s\S]*Retrying tunnel startup once/);
