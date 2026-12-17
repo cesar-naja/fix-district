@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { mcpClient } from './planner-mcp-client.mjs';
 import { appEnv, createGateway, envLeaks, SHUTDOWN_PATH, TOKEN_HEADER, verifyEndpoint } from './planner-endpoint.mjs';
 
 // Fixture app + fixture criteria + test-only auth. No Jira, Claude, Clerk or network.
@@ -110,37 +111,9 @@ test('verification fails for an unavailable endpoint, a commit mismatch, another
 
 // The actual trusted Playwright MCP server, from the trusted checkout, speaking MCP over stdio. ---
 
-function mcpClient(env) {
-  const child = spawn(process.execPath, [path.join(root, 'node_modules/playwright/cli.js'), 'run-test-mcp-server', '--config', 'e2e/planner/remote.playwright.config.ts'], { cwd: root, env, stdio: ['pipe', 'pipe', 'ignore'] });
-  const waiting = new Map();
-  let buffer = '';
-  let id = 0;
-  child.stdout.on('data', chunk => {
-    buffer += chunk;
-    for (let end; (end = buffer.indexOf('\n')) >= 0;) {
-      const line = buffer.slice(0, end).trim();
-      buffer = buffer.slice(end + 1);
-      if (line) { const message = JSON.parse(line); waiting.get(message.id)?.(message); }
-    }
-  });
-  const rpc = (method, params) => new Promise(resolve => { const n = ++id; waiting.set(n, resolve); child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: n, method, params })}\n`); });
-  return {
-    async start() {
-      await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'planner-test', version: '0' } });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    },
-    async tool(name, args = {}) {
-      const { result, error } = await rpc('tools/call', { name, arguments: { intent: 'planner integration test', ...args } });
-      assert.ok(!error && !result.isError, JSON.stringify(error ?? result));
-      return result.content.map(part => part.text ?? '').join('\n');
-    },
-    stop: () => child.kill(),
-  };
-}
-
 test('the trusted Playwright MCP server observes known page state in the isolated app', { timeout: 120_000 }, async () => {
   const stack = await startStack();
-  const mcp = mcpClient({ ...plannerEnv, PLANNER_ENDPOINT_URL: stack.url, PLANNER_ENDPOINT_TOKEN: TOKEN });
+  const mcp = mcpClient({ root, env: { ...plannerEnv, PLANNER_ENDPOINT_URL: stack.url, PLANNER_ENDPOINT_TOKEN: TOKEN } });
   try {
     await mcp.start();
     // The trusted remote seed (no Clerk, no emulator) opens the app's public home page.

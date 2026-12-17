@@ -1,0 +1,337 @@
+name: Planner tunnel fixture (two runners)
+
+# Fixture-only proof that the trusted Playwright MCP server on one GitHub-hosted
+# runner can browse the fixture app on a second one. No Jira, Claude, Clerk or
+# repository secrets; PLAYWRIGHT_PLANNER_ENABLED is not read. It does not touch
+# the live Planner workflow.
+#
+#   prepare  one random run token, passed to both runners as a job output (never
+#            an artifact, never printed; both runners mask it)
+#   app      runner A: fixture app + trusted gateway + Cloudflare quick tunnel.
+#            Publishes only the tunnel URL, run ID and SHA (no token).
+#   browser  runner B: waits (bounded) for the URL, checks that wrong tokens,
+#            unreachable endpoints and commit/run mismatches each block the
+#            handoff, drives the trusted MCP server through planner_setup_page,
+#            asserts the fixture heading, releases the app, and confirms the
+#            endpoint has stopped serving.
+#
+# Trigger: pull_request from this branch (runs the workflow file from the PR),
+# or workflow_dispatch (only once this file exists on the default branch).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/planner-tunnel-fixture.yml
+      - .github/scripts/planner-*.mjs
+      - .github/scripts/fixtures/planner/fixture-app.mjs
+      - e2e/planner/remote.playwright.config.ts
+      - e2e/planner/remote-seeds/**
+  workflow_dispatch:
+
+concurrency:
+  group: planner-tunnel-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  HEAD_SHA: ${{ github.sha }}
+  RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+  # Cloudflare quick tunnels only. The endpoint host must match.
+  PLANNER_TUNNEL_HOSTS: '*.trycloudflare.com'
+  CLOUDFLARED_VERSION: '2026.12.0'
+  CLOUDFLARED_SHA256: '55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef'
+
+jobs:
+  prepare:
+    name: Run token
+    # Same-repository branch only; manual runs are allowed.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/planner-tunnel-and-test-sessions') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      token: ${{ steps.token.outputs.value }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - id: token
+        run: node -e "process.stdout.write('value=' + require('node:crypto').randomBytes(32).toString('hex') + '\n')" >> "$GITHUB_OUTPUT"
+
+  app:
+    name: Fixture app runner
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      APP_PORT: '3100'
+      GATEWAY_PORT: '3101'
+    steps:
+      - name: Set app runner paths
+        run: |
+          {
+            printf 'DESCRIPTOR_FILE=%s\n' "$RUNNER_TEMP/private/descriptor.json"
+            printf 'DONE_FILE=%s\n' "$RUNNER_TEMP/private/done"
+            printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/public/endpoint.json"
+            printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/public/manifest.json"
+          } >> "$GITHUB_ENV"
+      - name: Mask the run token
+        run: echo "::add-mask::$RUN_TOKEN"
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Start the fixture app with an allowlisted environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/private" "$RUNNER_TEMP/public"
+          env -i PATH="$PATH" HOME="$HOME" PORT="$APP_PORT" nohup node .github/scripts/fixtures/planner/fixture-app.mjs > "$RUNNER_TEMP/app.log" 2>&1 &
+          timeout 30 bash -c 'until curl -fs "http://127.0.0.1:$APP_PORT/" >/dev/null; do sleep 1; done'
+      - name: Record the commit's files
+        run: node .github/scripts/planner-endpoint.mjs manifest
+      - name: Start the run-scoped gateway
+        run: |
+          nohup node .github/scripts/planner-endpoint.mjs gateway > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          timeout 30 bash -c 'until test -s "$DESCRIPTOR_FILE"; do sleep 1; done'
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Verify the gateway on the app runner
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --connect-timeout 3 --max-time 5 \
+            -H "x-planner-token: $RUN_TOKEN" "http://127.0.0.1:$GATEWAY_PORT/__planner/identity" |
+            jq --exit-status --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+              '.service == "planner-endpoint" and .sha == $sha and .runId == $run' > /dev/null
+          echo 'Local gateway serves the expected commit and run.'
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Install cloudflared (pinned, checksum verified)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+      # A quick tunnel needs no account and no credential. It is HTTPS, random
+      # per run, and unauthenticated at the edge, so the gateway's run token is
+      # the only access control.
+      - name: Open the tunnel to the gateway
+        id: tunnel
+        timeout-minutes: 4
+        run: |
+          compare_dns() {
+            local hostname="$1" addresses answer summary
+            echo "DNS comparison for $hostname while cloudflared is still running."
+            if addresses="$(timeout 3 getent ahostsv4 "$hostname" | awk '!seen[$1]++ {print $1}')" && [ -n "$addresses" ]; then
+              printf 'Runner resolver IPv4 addresses:\n%s\n' "$addresses"
+            else
+              echo 'Runner resolver returned no IPv4 addresses or timed out.'
+            fi
+            if answer="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 4 \
+                --get --data-urlencode "name=$hostname" --data-urlencode 'type=A' https://dns.google/resolve)" &&
+                summary="$(jq --exit-status --raw-output \
+                  'select(.Status | type == "number") | "status=\(.Status), IPv4 addresses=\([.Answer[]? | select(.type == 1) | .data] | join(", "))"' <<< "$answer")"; then
+              echo "Google Public DNS: $summary"
+            else
+              echo 'Google Public DNS lookup failed or returned an invalid response.'
+            fi
+          }
+
+          open_tunnel() {
+            local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code curl_exit deadline
+            local readiness_seconds=75 probe=0
+            env -u RUN_TOKEN nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate \
+              --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$prefix.log" > /dev/null 2>"$prefix.stderr" &
+            connector_pid=$!
+            for _ in $(seq 1 25); do
+              if ! kill -0 "$connector_pid" 2>/dev/null; then
+                exit_code=0
+                wait "$connector_pid" || exit_code=$?
+                echo "Tunnel startup $startup: cloudflared exited with code $exit_code before reporting a URL." >&2
+                return 1
+              fi
+              url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$prefix.log" 2>/dev/null | head -1 || true)"
+              if [ -n "$url" ]; then break; fi
+              sleep 1
+            done
+            if [ -z "$url" ]; then
+              echo "Tunnel startup $startup: cloudflared did not report a URL within 25 seconds." >&2
+              return 1
+            fi
+            # Keep the hostname while the connector registers and its DNS record becomes reachable.
+            deadline=$((SECONDS + readiness_seconds))
+            while (( SECONDS < deadline )); do
+              probe=$((probe + 1))
+              curl_exit=0
+              if ! kill -0 "$connector_pid" 2>/dev/null; then
+                exit_code=0
+                wait "$connector_pid" || exit_code=$?
+                echo "Tunnel startup $startup: cloudflared exited with code $exit_code before serving the gateway." >&2
+                return 1
+              fi
+              if status="$(curl --silent --show-error --connect-timeout 3 --max-time 5 \
+                  --output "$RUNNER_TEMP/tunnel-health.json" --write-out '%{http_code}' \
+                  -H "x-planner-token: $RUN_TOKEN" "$url/__planner/identity")"; then
+                if [ "$status" = 200 ] && jq --exit-status --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+                    '.service == "planner-endpoint" and .sha == $sha and .runId == $run' "$RUNNER_TEMP/tunnel-health.json" > /dev/null 2>&1; then
+                  echo "PLANNER_ENDPOINT_URL=$url" >> "$GITHUB_ENV"
+                  echo 'Tunnel is serving.'
+                  return 0
+                fi
+                if [ "$status" = 530 ] && grep -Eq '\b1033\b' "$RUNNER_TEMP/tunnel-health.json"; then
+                  echo "Tunnel startup $startup, probe $probe: HTTP 530 (Cloudflare error 1033)."
+                elif [ "$status" = 200 ]; then
+                  echo "Tunnel startup $startup, probe $probe: HTTP 200 with an unexpected gateway identity."
+                else
+                  echo "Tunnel startup $startup, probe $probe: HTTP $status."
+                fi
+              else
+                curl_exit=$?
+                echo "Tunnel startup $startup, probe $probe: curl exited with code $curl_exit."
+              fi
+              sleep 2
+            done
+            if [ "$curl_exit" = 6 ] && kill -0 "$connector_pid" 2>/dev/null; then
+              compare_dns "${url#https://}"
+            fi
+            echo "Tunnel startup $startup: the tunnel did not serve the expected gateway identity within $readiness_seconds seconds." >&2
+            return 1
+          }
+
+          for startup in 1 2; do
+            if open_tunnel "$startup"; then exit 0; fi
+            kill "$connector_pid" 2>/dev/null || true
+            for _ in 1 2 3; do
+              if ! kill -0 "$connector_pid" 2>/dev/null; then break; fi
+              sleep 1
+            done
+            kill -KILL "$connector_pid" 2>/dev/null || true
+            wait "$connector_pid" 2>/dev/null || true
+            if [ "$startup" = 1 ]; then
+              echo 'Retrying tunnel startup once.'
+              sleep 2
+            fi
+          done
+          exit 1
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Show sanitized connector diagnostics
+        if: ${{ failure() && steps.tunnel.outcome == 'failure' }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { existsSync, readFileSync } from 'node:fs';
+          import path from 'node:path';
+
+          const token = process.env.RUN_TOKEN;
+          for (const filename of ['cloudflared-1.log', 'cloudflared-1.stderr', 'cloudflared-2.log', 'cloudflared-2.stderr']) {
+            const log = path.join(process.env.RUNNER_TEMP, filename);
+            if (!existsSync(log)) continue;
+            const excerpt = readFileSync(log, 'utf8').trimEnd().split(/\r?\n/).slice(-25).join('\n');
+            if (!excerpt) continue;
+            console.log(filename);
+            console.log(token ? excerpt.replaceAll(token, '[redacted]') : excerpt);
+          }
+          NODE
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Publish the endpoint (URL, run ID and SHA only)
+        run: node .github/scripts/planner-endpoint.mjs publish
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Refuse to upload anything that contains the token
+        run: |
+          ! grep -rqF -- "$RUN_TOKEN" "$RUNNER_TEMP/public"
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixture-endpoint
+          path: |
+            ${{ runner.temp }}/public/endpoint.json
+            ${{ runner.temp }}/public/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Keep the app up while the browser runner works
+        run: HOLD_MINUTES=12 node .github/scripts/planner-endpoint.mjs hold
+      - name: Close the tunnel and stop the app
+        if: ${{ always() }}
+        run: |
+          pkill -f cloudflared || true
+          pkill -f planner-endpoint.mjs || true
+          pkill -f fixture-app.mjs || true
+          echo 'Tunnel, gateway and fixture app stopped.' >> "$GITHUB_STEP_SUMMARY"
+
+  browser:
+    name: Browser runner (trusted Playwright MCP)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Read-only: fetches the app runner's endpoint artifact.
+      actions: read
+    steps:
+      - name: Set browser runner paths
+        run: |
+          {
+            printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/endpoint/endpoint.json"
+            printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/endpoint/manifest.json"
+          } >> "$GITHUB_ENV"
+      - name: Mask the run token
+        run: echo "::add-mask::$RUN_TOKEN"
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - run: npm ci
+      - name: Install Playwright Chromium
+        timeout-minutes: 5
+        run: npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
+      - name: Wait for the app runner's endpoint (bounded)
+        timeout-minutes: 12
+        run: |
+          for _ in $(seq 1 130); do
+            if gh run download "$GITHUB_RUN_ID" -n fixture-endpoint -D "$RUNNER_TEMP/endpoint" 2>/dev/null; then exit 0; fi
+            state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '[.jobs[] | select(.name | contains("Fixture app runner")) | .conclusion // "pending"] | first')"
+            case "$state" in failure|cancelled|skipped) echo "The app runner ended with $state; no endpoint exists." >&2; exit 1;; esac
+            sleep 5
+          done
+          echo 'Timed out waiting for the app runner endpoint.' >&2
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Browse the fixture app from this runner and check every bad endpoint
+        timeout-minutes: 8
+        run: node .github/scripts/planner-cross-runner.mjs browser
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+      - name: Release the app runner after an interrupted browser check
+        if: ${{ failure() || cancelled() }}
+        run: node .github/scripts/planner-cross-runner.mjs cleanup
+        env:
+          RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+
+  result:
+    name: Cross-runner result
+    needs: [prepare, app, browser]
+    if: ${{ always() && needs.prepare.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          test "$APP" = "success"
+          test "$BROWSER" = "success"
+          echo 'Cross-runner check passed: the browser runner observed the fixture app on the app runner.' >> "$GITHUB_STEP_SUMMARY"
+        env:
+          APP: ${{ needs.app.result }}
+          BROWSER: ${{ needs.browser.result }}
