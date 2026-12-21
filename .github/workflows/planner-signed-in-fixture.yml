@@ -195,6 +195,9 @@ jobs:
           fi
           pkill -f cloudflared || true
           pkill -f planner-endpoint.mjs || true
+          if [ -f .github/scripts/planner-tunnel-dns.mjs ]; then
+            node .github/scripts/planner-tunnel-dns.mjs clear || status=1
+          fi
           if [ -n "$pid" ]; then
             setup_status="$(cat "$RUNNER_TEMP/private/setup.status" 2>/dev/null || echo unknown)"
             if [ "$setup_status" != 0 ]; then
@@ -250,6 +253,8 @@ jobs:
           exit 1
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Resolve the published tunnel hostname
+        run: node .github/scripts/planner-tunnel-dns.mjs configure-artifact
       - name: Signed-out checks, then signed-in checks as a disposable customer and technician
         timeout-minutes: 12
         run: node .github/scripts/planner-cross-runner.mjs browser 2> "$RUNNER_TEMP/planner-browser.stderr"
@@ -264,6 +269,13 @@ jobs:
         run: node .github/scripts/planner-cross-runner.mjs cleanup
         env:
           RUN_TOKEN: ${{ needs.prepare.outputs.token }}
+
+      - name: Remove the temporary tunnel DNS entry
+        if: ${{ always() }}
+        run: |
+          if [ -f .github/scripts/planner-tunnel-dns.mjs ]; then
+            node .github/scripts/planner-tunnel-dns.mjs clear
+          fi
 
   result:
     name: Signed-in cross-runner result

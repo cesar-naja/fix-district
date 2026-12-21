@@ -12,6 +12,7 @@ import { createGateway, IDENTITY_PATH, SETUP_PREFIX, TOKEN_HEADER } from './plan
 import { runBrowserCheck } from './planner-cross-runner.mjs';
 import { establishSessions, removeSessions, scrub, SessionError } from './planner-sessions.mjs';
 import { runSignedInCheck } from './planner-signed-in.mjs';
+import { publicAddresses, publishedTunnelUrl, tunnelHostname } from './planner-tunnel-dns.mjs';
 
 // LOCAL ONLY. Fixture app with fixture sign-in tickets, loopback HTTP, no Clerk,
 // no tunnel. It proves the code paths (separate contexts, per-origin cookies,
@@ -203,6 +204,31 @@ test('browser check with signed-in checks: success, and a blocked sign-in still 
   assert.ok(blocked.lines.some(line => line.startsWith('BLOCKED: signed-in check')));
 });
 
+test('tunnel DNS fallback accepts the expected HTTPS endpoint and only public IPv4 answers', async () => {
+  const url = 'https://fixture-host.trycloudflare.com';
+  const descriptor = { url, sha: SHA, runId: RUN };
+  assert.equal(tunnelHostname(publishedTunnelUrl(descriptor, { sha: SHA, runId: RUN })), 'fixture-host.trycloudflare.com');
+  assert.throws(() => publishedTunnelUrl(descriptor, { sha: SHA, runId: 'other' }), /invalid for this commit and run/);
+  assert.throws(() => publishedTunnelUrl({ ...descriptor, token: TOKEN }, { sha: SHA, runId: RUN }), /invalid/);
+  for (const invalid of ['http://fixture-host.trycloudflare.com', 'https://fixture-host.trycloudflare.com.evil.test',
+    'https://fixture-host.trycloudflare.com:8443', 'https://user@fixture-host.trycloudflare.com']) {
+    assert.throws(() => tunnelHostname(invalid), /Expected an HTTPS Cloudflare Quick Tunnel hostname/);
+  }
+
+  const dnsReply = async target => {
+    assert.equal(target.origin, 'https://dns.google');
+    assert.equal(target.searchParams.get('name'), 'fixture-host.trycloudflare.com');
+    assert.equal(target.searchParams.get('type'), 'A');
+    return Response.json({ Status: 0, Answer: [
+      { type: 1, data: '127.0.0.1' }, { type: 1, data: '169.254.169.254' },
+      { type: 5, data: 'target.trycloudflare.com.' }, { type: 1, data: '104.16.230.132' },
+      { type: 1, data: '104.16.230.132' },
+    ] });
+  };
+  assert.deepEqual(await publicAddresses(tunnelHostname(url), dnsReply), ['104.16.230.132']);
+  await assert.rejects(publicAddresses(tunnelHostname(url), async () => Response.json({ Status: 3 })), /no usable IPv4 addresses/);
+});
+
 // The workflow's shape. -------------------------------------------------------
 
 let YAML;
@@ -244,17 +270,24 @@ test('signed-in workflow: no repo secrets, Clerk secret stays on the app runner,
   assert.match(JSON.stringify(jobs.app.steps), /HOLD_MINUTES=13/);
   // The browser runner removes session state, always, and releases the app after an interruption.
   assert.equal(jobs.browser.steps.find(step => step.name === 'Remove session state').if, '${{ always() }}');
-  assert.equal(jobs.browser.steps.at(-1).if, '${{ failure() || cancelled() }}');
+  const release = jobs.browser.steps.find(step => step.name?.startsWith('Release the app runner'));
+  assert.equal(release.if, '${{ failure() || cancelled() }}');
+  assert.match(jobs.browser.steps.at(-1).run, /planner-tunnel-dns\.mjs clear/);
+  assert.equal(jobs.browser.steps.at(-1).if, '${{ always() }}');
+  const resolveHost = jobs.browser.steps.findIndex(step => step.run?.includes('planner-tunnel-dns.mjs configure-artifact'));
+  assert.ok(resolveHost > jobs.browser.steps.findIndex(step => step.name?.startsWith('Wait for the app runner')));
+  assert.ok(resolveHost < jobs.browser.steps.findIndex(step => step.env?.SIGNED_IN));
+  assert.match(cleanup.run, /planner-tunnel-dns\.mjs clear/);
   assert.equal(jobs.browser.steps.find(step => step.run?.includes('planner-cross-runner.mjs browser')).env.SIGNED_IN, 'true');
   assert.deepEqual(jobs.browser.permissions, { contents: 'read', actions: 'read' });
   for (const name of ['prepare', 'app', 'browser', 'result']) assert.ok(jobs[name]['timeout-minutes'] <= 35, name);
   assert.match(jobs.result.steps[0].run, /test "\$APP" = "success"[\s\S]*test "\$BROWSER" = "success"/);
 });
 
-test('the tunnel action is the signed-out workflow\'s own step, verbatim', { skip: !YAML && 'yaml package unavailable' }, () => {
+test('the signed-in tunnel action adds the DNS fallback and preserves connector diagnostics', { skip: !YAML && 'yaml package unavailable' }, () => {
   const action = YAML.parse(readFileSync(path.join(root, '.github/actions/open-planner-tunnel/action.yml'), 'utf8'));
   const original = YAML.parse(readFileSync(path.join(root, '.github/workflows/planner-tunnel-fixture.yml'), 'utf8')).jobs.app.steps;
   const index = original.findIndex(step => step.id === 'tunnel');
-  assert.equal(action.runs.steps[0].run, original[index].run);
+  assert.match(action.runs.steps[0].run, /\[ "\$curl_exit" = 6 \][\s\S]*next_dns_check=\$\(\(SECONDS \+ 15\)\)[\s\S]*planner-tunnel-dns\.mjs configure "\$url"/);
   assert.equal(action.runs.steps[1].run, original[index + 1].run);
 });

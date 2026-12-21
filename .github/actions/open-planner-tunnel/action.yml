@@ -39,7 +39,7 @@ runs:
 
         open_tunnel() {
           local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code curl_exit deadline
-          local readiness_seconds=75 probe=0
+          local readiness_seconds=75 probe=0 next_dns_check=0
           env -u RUN_TOKEN nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate \
             --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$prefix.log" > /dev/null 2>"$prefix.stderr" &
           connector_pid=$!
@@ -88,6 +88,11 @@ runs:
             else
               curl_exit=$?
               echo "Tunnel startup $startup, probe $probe: curl exited with code $curl_exit."
+              if [ "$curl_exit" = 6 ] && (( SECONDS >= next_dns_check )); then
+                next_dns_check=$((SECONDS + 15))
+                node .github/scripts/planner-tunnel-dns.mjs configure "$url" ||
+                  echo 'DNS fallback did not find a usable address yet.'
+              fi
             fi
             sleep 2
           done
