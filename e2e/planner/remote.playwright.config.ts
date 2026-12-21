@@ -17,6 +17,8 @@ const url = process.env.PLANNER_ENDPOINT_URL;
 const token = process.env.PLANNER_ENDPOINT_TOKEN;
 if (!url || !token) throw new Error('PLANNER_ENDPOINT_URL and PLANNER_ENDPOINT_TOKEN are required.');
 const target = new URL(url);
+/** Where the browser runner keeps per-role session state. It never leaves that runner. */
+const sessionsDir = process.env.PLANNER_SESSIONS_DIR;
 
 export default defineConfig({
   testDir: path.join(__dirname, 'remote-seeds'),
@@ -37,5 +39,11 @@ export default defineConfig({
     actionTimeout: 15_000,
     navigationTimeout: 30_000,
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  // `chromium` is the first project and so the default for planner_setup_page: signed out.
+  // `customer` and `technician` exist only when the browser runner has established their
+  // sessions (see .github/scripts/planner-sessions.mjs). Each project is its own browser context.
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    ...(sessionsDir ? ['customer', 'technician'].map(role => ({ name: role, use: { ...devices['Desktop Chrome'], storageState: path.join(sessionsDir, `${role}.json`) } })) : []),
+  ],
 });

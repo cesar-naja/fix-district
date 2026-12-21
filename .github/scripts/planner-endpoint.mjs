@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 
 export const IDENTITY_PATH = '/__planner/identity';
 export const SHUTDOWN_PATH = '/__planner/shutdown';
+export const SETUP_PREFIX = '/__planner/setup';
 export const TOKEN_HEADER = 'x-planner-token';
 export const TOKEN_COOKIE = 'planner_token';
 export const SERVICE = 'planner-endpoint';
@@ -51,7 +52,7 @@ function forwardedHeaders(headers) {
   return out;
 }
 
-export function createGateway({ upstreamPort, token, sha, runId, upstreamHost = '127.0.0.1', onShutdown = () => {} }) {
+export function createGateway({ upstreamPort, token, sha, runId, upstreamHost = '127.0.0.1', onShutdown = () => {}, setupPort }) {
   if (!token || token.length < 32) throw new Error('The gateway needs a run token of at least 32 characters.');
   sha40(sha);
   const server = http.createServer((req, res) => {
@@ -60,9 +61,13 @@ export function createGateway({ upstreamPort, token, sha, runId, upstreamHost = 
     const { pathname } = new URL(req.url, 'http://gateway');
     if (pathname === IDENTITY_PATH) return reply(200, { service: SERVICE, sha, runId });
     if (pathname === SHUTDOWN_PATH && req.method === 'POST') { reply(200, { ok: true }); setImmediate(onShutdown); return; }
-    if (pathname.startsWith('/__planner/')) return reply(404, { error: 'not found' });
+    // The optional setup side (disposable sign-ins) is a second loopback server,
+    // reachable only here, with the run token, under /__planner/setup/.
+    const isSetup = setupPort && pathname.startsWith(`${SETUP_PREFIX}/`);
+    if (pathname.startsWith('/__planner/') && !isSetup) return reply(404, { error: 'not found' });
     if (!['GET', 'HEAD', 'POST'].includes(req.method)) return reply(405, { error: 'method not allowed' });
-    const upstream = http.request({ host: upstreamHost, port: upstreamPort, method: req.method, path: req.url, headers: forwardedHeaders(req.headers) }, response => {
+    const target = isSetup ? { port: setupPort, path: req.url.slice(SETUP_PREFIX.length) } : { port: upstreamPort, path: req.url };
+    const upstream = http.request({ host: upstreamHost, port: target.port, method: req.method, path: target.path, headers: forwardedHeaders(req.headers) }, response => {
       res.writeHead(response.statusCode, response.headers);
       response.pipe(res);
     });
@@ -153,7 +158,8 @@ async function gateway() {
   const sha = sha40(process.env.HEAD_SHA);
   // A workflow may supply the run token (RUN_TOKEN) so it never has to travel in an artifact.
   const token = process.env.RUN_TOKEN || randomBytes(32).toString('hex');
-  const server = createGateway({ upstreamPort: Number(process.env.APP_PORT), token, sha, runId: process.env.RUN_ID, onShutdown: () => { writeFileSync(process.env.DONE_FILE, 'done'); server.close(); process.exit(0); } });
+  const setupPort = process.env.SETUP_PORT ? Number(process.env.SETUP_PORT) : undefined;
+  const server = createGateway({ upstreamPort: Number(process.env.APP_PORT), setupPort, token, sha, runId: process.env.RUN_ID, onShutdown: () => { writeFileSync(process.env.DONE_FILE, 'done'); server.close(); process.exit(0); } });
   await new Promise(resolve => server.listen(Number(process.env.GATEWAY_PORT), '127.0.0.1', resolve));
   mkdirSync(path.dirname(process.env.DESCRIPTOR_FILE), { recursive: true });
   writeFileSync(process.env.DESCRIPTOR_FILE, JSON.stringify({ token, sha, runId: process.env.RUN_ID, port: Number(process.env.GATEWAY_PORT) }));

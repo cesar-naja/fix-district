@@ -79,7 +79,7 @@ export async function releaseApp({ descriptor, manifest, sha, runId, token, allo
 }
 
 // Returns the list of checks that passed and throws on the first failure.
-export async function runBrowserCheck({ root, descriptor, manifest, token, sha, runId, allowedHosts, allowLoopback = false, unavailableUrl, log = () => {}, stopTimeoutMs }) {
+export async function runBrowserCheck({ root, descriptor, manifest, token, sha, runId, allowedHosts, allowLoopback = false, unavailableUrl, signedIn, log = () => {}, stopTimeoutMs }) {
   checkPublishedFiles({ descriptor, manifest, sha, runId });
   const { url } = descriptor;
   const other = sha === 'f'.repeat(40) ? 'e'.repeat(40) : 'f'.repeat(40);
@@ -108,16 +108,31 @@ export async function runBrowserCheck({ root, descriptor, manifest, token, sha, 
   try {
     await mcp.start();
     const page = await mcp.tool('planner_setup_page', { seedFile: 'e2e/planner/remote-seeds/seed.spec.ts' });
-    if (!page.includes(`heading "${KNOWN_HEADING}"`)) throw new Error(`MCP did not observe the heading "${KNOWN_HEADING}".`);
-    pass(`MCP observed the heading "${KNOWN_HEADING}"`);
+    if (signedIn) {
+      if (!page.includes('navigation "Primary"')) throw new Error('MCP did not observe the signed-out homepage navigation.');
+      pass('MCP observed the signed-out homepage');
+    } else {
+      if (!page.includes('heading "' + KNOWN_HEADING + '"')) throw new Error('MCP did not observe the heading "' + KNOWN_HEADING + '".');
+      pass('MCP observed the heading "' + KNOWN_HEADING + '"');
+    }
+  } catch (error) {
+    if (signedIn) throw new Error('Playwright MCP could not verify the signed-out homepage.');
+    throw error;
   } finally { mcp.stop(); }
   const after = await runVerify({ ...base, phase: 'post' });
   if (after.status !== 0) throw new Error(`The endpoint failed post-run verification: ${after.stderr.trim()}`);
   pass('re-verified after the browser session');
 
+  // Optional signed-in checks. A failure is reported as BLOCKED, but cleanup below still runs.
+  let blocked;
+  if (signedIn) {
+    try { for (const line of await signedIn()) pass(line); } catch (error) { blocked = error; log(`BLOCKED: signed-in check: ${error.message}`); }
+  }
+
   // Cleanup: release the app, then confirm the endpoint stops serving.
   await releaseApp({ descriptor, manifest, sha, runId, token, allowedHosts, allowLoopback });
   pass(`endpoint stopped serving after cleanup (${await stopsServing({ url, timeoutMs: stopTimeoutMs })})`);
+  if (blocked) throw Object.assign(new Error(`Signed-in check BLOCKED: ${blocked.message}`), { passed });
   return passed;
 }
 
@@ -140,7 +155,7 @@ const command = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPa
 if (command === 'cleanup' && existsSync(process.env.ENDPOINT_FILE ?? '') && existsSync(process.env.MANIFEST_FILE ?? '')) {
   try {
     await releaseApp(endpointInputs());
-  } catch (error) {
+  } catch {
     console.warn('The browser runner could not release the app. The app runner will use its cleanup timeout.');
   }
 }
@@ -152,17 +167,32 @@ if (command === 'browser') {
     if (summary) appendFileSync(summary, `## ${heading}\n\n${lines.map(line => `- ${line}`).join('\n')}\n`);
     process.exitCode = status;
   };
+  const root = path.resolve(here, '../..');
+  const log = line => { lines.push(line); console.log(line); };
+  const inputs = endpointInputs();
+  // SIGNED_IN=true adds the disposable customer/technician checks. The Clerk
+  // secret never reaches this runner: sessions come from tickets served through
+  // the authenticated tunnel and live only in a private directory removed below.
+  const signedIn = process.env.SIGNED_IN === 'true' ? async () => {
+    const { chromium } = await import('playwright');
+    const { establishSessions, removeSessions } = await import('./planner-sessions.mjs');
+    const { runSignedInCheck } = await import('./planner-signed-in.mjs');
+    const sessionsDir = process.env.PLANNER_SESSIONS_DIR;
+    try {
+      const { fixture } = await establishSessions({ url: inputs.descriptor.url, token: inputs.token, sessionsDir, launch: () => chromium.launch(), log });
+      return await runSignedInCheck({ root, url: inputs.descriptor.url, token: inputs.token, sessionsDir, fixture, log });
+    } finally { removeSessions(sessionsDir); }
+  } : undefined;
   try {
     await runBrowserCheck({
-      ...endpointInputs(),
-      root: path.resolve(here, '../..'),
+      ...inputs, root, signedIn,
       unavailableUrl: `https://planner-fixture-unavailable-${process.env.RUN_ID}.trycloudflare.com`,
-      log: line => { lines.push(line); console.log(line); },
+      log,
     });
     finish('Cross-runner Playwright MCP check: passed', 0);
   } catch (error) {
     lines.push(`FAILED: ${error.message}`);
     console.error(error.message);
-    finish('Cross-runner Playwright MCP check: FAILED', 1);
+    finish(error.message.startsWith('Signed-in check BLOCKED') ? 'Cross-runner Playwright MCP check: signed-in check BLOCKED' : 'Cross-runner Playwright MCP check: FAILED', 1);
   }
 }
