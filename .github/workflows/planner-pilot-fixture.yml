@@ -1,0 +1,225 @@
+name: Planner pilot rehearsal (fixture only)
+
+# Rehearses the pilot's Planner path before any Jira run, with no Jira, Claude
+# or repository secrets, and without reading PLAYWRIGHT_PLANNER_ENABLED:
+#
+#   gate     the real eligibility check: a failed regression and a stale PR
+#            head are blocked; a passing sample is eligible.
+#   start    the real Start Planner approval (environment planner-approval).
+#   app      planner-app.yml, exactly as the live Planner calls it: this
+#            branch's head as the tested commit, the emulator, a disposable
+#            Clerk app, a disposable customer and technician, gateway, tunnel.
+#   browser  the live Planner's browser action (verify, sign in both roles,
+#            check customer, technician and signed-out contexts), then an
+#            unavailable endpoint, a refused sign-in and a stale head must all
+#            block; the credential scan must catch real session values; cleanup
+#            must stop the endpoint.
+#
+# Trigger: pull_request from fix/planner-jira-pilot (runs the workflow file from
+# the PR), or workflow_dispatch once this file is on the default branch.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - .github/workflows/planner-pilot-fixture.yml
+      - .github/workflows/planner-app.yml
+      - .github/workflows/playwright-planner.yml
+      - .github/actions/open-planner-tunnel/**
+      - .github/actions/planner-browser/**
+      - .github/scripts/planner-*.mjs
+      - .github/scripts/playwright-planner.mjs
+      - e2e/planner/**
+  workflow_dispatch:
+
+concurrency:
+  group: planner-pilot-fixture-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Planner gate (failed regression, stale head, passing sample)
+    # Same-repository branch only; manual runs are allowed.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/planner-jira-pilot') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      eligible: ${{ steps.pass.outputs.eligible }}
+      tested_sha: ${{ steps.sha.outputs.value }}
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASELINE_RESULT: success
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - id: sha
+        run: echo "value=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+      - name: A failed regression is blocked
+        run: |
+          node .github/scripts/planner-smoke.mjs sample-report fail
+          GITHUB_OUTPUT="$RUNNER_TEMP/fail.out" node .github/scripts/playwright-planner.mjs gate
+          grep -qx 'eligible=false' "$RUNNER_TEMP/fail.out"
+          grep -q 'regression did not pass' "$RUNNER_TEMP/planner-gate.md"
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/results
+          REGRESSION_RESULT: failure
+          REGRESSION_OUTCOME: failure
+          CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: A stale PR head is blocked, even with passing checks
+        run: |
+          node .github/scripts/planner-smoke.mjs sample-report pass
+          GITHUB_OUTPUT="$RUNNER_TEMP/stale.out" CURRENT_HEAD_SHA="$(printf 'f%.0s' $(seq 1 40))" node .github/scripts/playwright-planner.mjs gate
+          grep -qx 'eligible=false' "$RUNNER_TEMP/stale.out"
+          grep -q 'draft PR head moved' "$RUNNER_TEMP/planner-gate.md"
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/results
+          REGRESSION_RESULT: success
+          REGRESSION_OUTCOME: success
+      - name: Passing checks at the current head are eligible
+        id: pass
+        run: |
+          node .github/scripts/planner-smoke.mjs sample-report pass
+          node .github/scripts/playwright-planner.mjs gate
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/results
+          REGRESSION_RESULT: success
+          REGRESSION_OUTCOME: success
+          CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  start:
+    name: Planner approval
+    needs: gate
+    if: ${{ needs.gate.outputs.eligible == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/planner-start.yml
+    with:
+      head_sha: ${{ needs.gate.outputs.tested_sha }}
+
+  token:
+    name: Run token
+    needs: start
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      token: ${{ steps.token.outputs.value }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - id: token
+        run: node -e "process.stdout.write('value=' + require('node:crypto').randomBytes(32).toString('hex') + '\n')" >> "$GITHUB_OUTPUT"
+
+  app:
+    name: Isolated app
+    needs: [gate, token]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/planner-app.yml
+    with:
+      head_sha: ${{ needs.gate.outputs.tested_sha }}
+    secrets:
+      RUN_TOKEN: ${{ needs.token.outputs.token }}
+
+  browser:
+    name: Browser runner (no Claude)
+    needs: [gate, token]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      HEAD_SHA: ${{ needs.gate.outputs.tested_sha }}
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the endpoint and sign in the disposable roles
+        timeout-minutes: 40
+        uses: ./.github/actions/planner-browser
+        with:
+          run-token: ${{ needs.token.outputs.token }}
+          github-token: ${{ github.token }}
+      - name: An unavailable endpoint blocks the handoff and exports nothing
+        run: |
+          jq --arg url "https://planner-pilot-unavailable-${RUN_ID}.trycloudflare.com" '.url = $url' "$ENDPOINT_FILE" > "$RUNNER_TEMP/unavailable.json"
+          : > "$RUNNER_TEMP/unavailable.env"
+          if ENDPOINT_FILE="$RUNNER_TEMP/unavailable.json" GITHUB_ENV="$RUNNER_TEMP/unavailable.env" PHASE=unavailable \
+              node .github/scripts/planner-endpoint.mjs verify 2> "$RUNNER_TEMP/unavailable.err"; then
+            echo '::error::An unavailable endpoint was accepted.'; exit 1
+          fi
+          grep -q 'endpoint is unavailable' "$RUNNER_TEMP/unavailable.err"
+          test ! -s "$RUNNER_TEMP/unavailable.env"
+        env:
+          RUN_TOKEN: ${{ needs.token.outputs.token }}
+      - name: A refused sign-in leaves no session state and exports nothing
+        run: |
+          : > "$RUNNER_TEMP/refused.env"
+          if PLANNER_ENDPOINT_TOKEN="$(openssl rand -hex 32)" PLANNER_SESSIONS_DIR="$RUNNER_TEMP/refused-sessions" \
+              PLANNER_FIXTURE_FILE="$RUNNER_TEMP/refused-fixture.json" GITHUB_ENV="$RUNNER_TEMP/refused.env" GITHUB_STEP_SUMMARY=/dev/null \
+              node .github/scripts/planner-sessions.mjs establish > "$RUNNER_TEMP/refused.out" 2>/dev/null; then
+            echo '::error::A refused sign-in was accepted.'; exit 1
+          fi
+          grep -q 'Disposable sign-in BLOCKED: The setup side answered GET /fixture with HTTP 401' "$RUNNER_TEMP/refused.out"
+          test ! -e "$RUNNER_TEMP/refused-sessions"
+          test ! -e "$RUNNER_TEMP/refused-fixture.json"
+          test ! -s "$RUNNER_TEMP/refused.env"
+      - name: A stale PR head stops the Planner
+        run: |
+          if CURRENT_HEAD_SHA="$(printf 'f%.0s' $(seq 1 40))" GITHUB_STEP_SUMMARY=/dev/null node .github/scripts/playwright-planner.mjs head 2>/dev/null; then
+            echo '::error::A stale PR head was accepted.'; exit 1
+          fi
+      - name: The plan check refuses real session values
+        run: |
+          node --input-type=module -e "
+            import { credentialLeak } from './.github/scripts/playwright-planner.mjs';
+            import { sessionSecrets } from './.github/scripts/planner-sessions.mjs';
+            const values = sessionSecrets(process.env.PLANNER_SESSIONS_DIR);
+            if (values.length < 2) throw new Error('Expected session values for both roles.');
+            if (!values.every(value => credentialLeak('plan text ' + value + ' more', values))) throw new Error('A session value was not caught.');
+            if (credentialLeak('A plan with no credentials.', values)) throw new Error('A clean plan was refused.');
+          "
+      - name: Remove session state, release the app, remove the DNS entry
+        if: ${{ always() }}
+        run: |
+          rm -rf "$PLANNER_SESSIONS_DIR" "$PLANNER_FIXTURE_FILE" "$RUNNER_TEMP/refused-sessions"
+          node .github/scripts/planner-endpoint.mjs shutdown
+          node .github/scripts/planner-tunnel-dns.mjs clear
+        env:
+          RUN_TOKEN: ${{ needs.token.outputs.token }}
+      - name: The endpoint stops serving after cleanup
+        run: |
+          node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            import { stopsServing } from './.github/scripts/planner-cross-runner.mjs';
+            const { url } = JSON.parse(readFileSync(process.env.ENDPOINT_FILE, 'utf8'));
+            console.log('Endpoint stopped serving: ' + await stopsServing({ url }));
+          "
+
+  result:
+    name: Pilot rehearsal result
+    needs: [gate, start, app, browser]
+    if: ${{ always() && needs.gate.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: |
+          test "$GATE" = "success"
+          test "$START" = "success"
+          test "$APP" = "success"
+          test "$BROWSER" = "success"
+          echo 'Pilot rehearsal passed: gate, approval, both disposable roles, signed-out access, failure handling and cleanup.' >> "$GITHUB_STEP_SUMMARY"
+        env:
+          GATE: ${{ needs.gate.result }}
+          START: ${{ needs.start.result }}
+          APP: ${{ needs.app.result }}
+          BROWSER: ${{ needs.browser.result }}

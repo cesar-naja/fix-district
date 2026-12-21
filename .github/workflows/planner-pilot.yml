@@ -1,0 +1,108 @@
+name: Planner pilot (one Jira story, one draft PR)
+run-name: 'Planner pilot: ${{ inputs.issue_key }}, PR #${{ inputs.pr_number }}'
+
+# Manual entry point for the Playwright Planner on one existing draft PR that
+# "Jira story to draft PR" opened. It does not need PLAYWRIGHT_PLANNER_ENABLED
+# and does not change the Jira workflow, which keeps its Planner off.
+#
+#   resolve    trusted, default branch only: the PR is an open draft in this
+#              repository, opened by the Jira workflow for this story, with no
+#              automation or credential changes. Records its head commit.
+#   baseline   the existing Baseline checks at that commit.
+#   regression the existing isolated browser regression at that commit.
+#   planner    playwright-planner.yml: blocked unless both passed and the PR
+#              head has not moved, then Start Planner approval, then the plan.
+#              The pilot ends with the plan uploaded for human review.
+on:
+  workflow_dispatch:
+    inputs:
+      issue_key:
+        description: Jira issue key (for example FD-1)
+        required: true
+        type: string
+      pr_number:
+        description: Number of the draft PR that "Jira story to draft PR" opened for that story
+        required: true
+        type: number
+
+concurrency:
+  group: planner-pilot-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Verify the draft PR and record its head
+    # Only the reviewed workflow on the default branch may receive secrets.
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      pr: ${{ steps.resolve.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Read the draft PR and its changed files
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'pr_number must be a positive integer.' >&2; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/pilot-pr.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | {filename, previous_filename}' > "$RUNNER_TEMP/pilot-files.jsonl"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+      - name: Check the PR against the Jira story and record its head commit
+        id: resolve
+        run: node .github/scripts/planner-pilot.mjs resolve
+        env:
+          ISSUE_KEY: ${{ inputs.issue_key }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+          PR_FILE: ${{ runner.temp }}/pilot-pr.json
+          FILES_FILE: ${{ runner.temp }}/pilot-files.jsonl
+
+  baseline:
+    name: Baseline checks without test secrets
+    needs: resolve
+    uses: ./.github/workflows/baseline.yml
+    with:
+      head_sha: ${{ needs.resolve.outputs.head_sha }}
+
+  regression:
+    name: Full Playwright regression
+    needs: [resolve, baseline]
+    uses: ./.github/workflows/clerk-isolation-regression.yml
+    with:
+      head_sha: ${{ needs.resolve.outputs.head_sha }}
+
+  planner:
+    name: Playwright Planner handoff
+    needs: [resolve, baseline, regression]
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
+    uses: ./.github/workflows/playwright-planner.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    with:
+      head_sha: ${{ needs.resolve.outputs.head_sha }}
+      issue_key: ${{ inputs.issue_key }}
+      pr: ${{ needs.resolve.outputs.pr }}
+      baseline_result: ${{ needs.baseline.result }}
+      regression_result: ${{ needs.regression.result }}
+      regression_outcome: ${{ needs.regression.outputs.outcome }}
+    secrets:
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

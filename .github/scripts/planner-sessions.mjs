@@ -1,5 +1,6 @@
-import { chmodSync, mkdirSync, rmSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SETUP_PREFIX, TOKEN_COOKIE, TOKEN_HEADER } from './planner-endpoint.mjs';
 
 // ---------------------------------------------------------------------------
@@ -27,6 +28,38 @@ export function scrub(text, secrets = []) {
 
 export class SessionError extends Error {
   constructor(message) { super(message); this.name = 'SessionError'; }
+}
+
+// The fixture comes from the app runner, which runs generated code. Its values
+// reach GITHUB_ENV and the Planner prompt on the credentialed runner, so each
+// one must match a narrow shape (no newlines, no other hosts).
+const FIXTURE_SHAPE = {
+  repairId: /^[A-Za-z0-9_-]{1,128}$/,
+  marker: /^[A-Za-z0-9_-]{1,64}$/,
+  brand: /^[A-Za-z0-9 ._-]{1,64}$/,
+  model: /^[A-Za-z0-9 ._-]{1,64}$/,
+  frontendApi: /^[a-z0-9-]+\.clerk\.accounts\.dev$/,
+  testingToken: /^[A-Za-z0-9._~+/=-]{8,4096}$/,
+};
+
+export function validateFixture(fixture) {
+  const bad = Object.entries(FIXTURE_SHAPE).filter(([name, shape]) => typeof fixture?.[name] !== 'string' || !shape.test(fixture[name])).map(([name]) => name);
+  if (bad.length) throw new SessionError(`The setup side returned an invalid fixture (${bad.join(', ')}).`);
+  return Object.fromEntries(Object.keys(FIXTURE_SHAPE).map(name => [name, fixture[name]]));
+}
+
+// Every cookie and storage value in the saved session files, for masking and
+// for refusing to publish a plan that contains one.
+export function sessionSecrets(sessionsDir) {
+  if (!sessionsDir || !existsSync(sessionsDir)) return [];
+  const values = [];
+  for (const file of readdirSync(sessionsDir).filter(name => name.endsWith('.json'))) {
+    let state;
+    try { state = JSON.parse(readFileSync(path.join(sessionsDir, file), 'utf8')); } catch { continue; }
+    for (const cookie of state.cookies ?? []) values.push(cookie.value);
+    for (const origin of state.origins ?? []) for (const item of origin.localStorage ?? []) values.push(item.value);
+  }
+  return [...new Set(values.filter(value => typeof value === 'string' && value.length >= 8))];
 }
 
 async function setupCall({ url, token, pathname, method = 'GET', body, fetchImpl = fetch }) {
@@ -71,17 +104,20 @@ export function assertOriginCookies(state, hostname, required = /^__(session|cli
  * names the exact failure, with credentials scrubbed. Cleans up partial state.
  */
 export async function establishSessions({
-  url, token, sessionsDir, launch, prepare = clerkPrepare, signIn = clerkSignIn, requiredCookie, fetchImpl = fetch, log = () => {},
+  url, token, sessionsDir, launch, prepare = clerkPrepare, signIn = clerkSignIn, requiredCookie, fetchImpl = fetch, log = () => {}, onSecret = () => {},
 }) {
   const origin = new URL(url);
-  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   const call = options => setupCall({ url, token, fetchImpl, ...options });
-  const fixture = await call({ pathname: '/fixture' });
+  const fixture = validateFixture(await call({ pathname: '/fixture' }));
+  onSecret(fixture.testingToken);
+  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
   const secrets = [token, fixture.testingToken];
   const browser = await launch();
   try {
     for (const role of ROLES) {
       const { ticket } = await call({ pathname: '/ticket', method: 'POST', body: { role } });
+      if (typeof ticket !== 'string' || !ticket) throw new SessionError(`The setup side returned no ${role} sign-in ticket.`);
+      onSecret(ticket);
       secrets.push(ticket);
       // A separate context per role, with the run token as a cookie for this host only.
       const context = await browser.newContext({
@@ -124,4 +160,47 @@ export async function establishSessions({
 
 export function removeSessions(sessionsDir) {
   rmSync(sessionsDir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------------------
+// Workflow command for the credentialed Planner job (the browser runner):
+// sign in both disposable roles through the verified endpoint, mask every
+// credential, hand the MCP server what it needs through GITHUB_ENV, and prove
+// all three contexts (customer, technician, signed out) through MCP before
+// Claude starts. On any failure the session state is removed.
+// ---------------------------------------------------------------------------
+
+const mask = value => console.log(`::add-mask::${value}`);
+
+async function establish() {
+  const url = process.env.PLANNER_ENDPOINT_URL;
+  const token = process.env.PLANNER_ENDPOINT_TOKEN;
+  const sessionsDir = process.env.PLANNER_SESSIONS_DIR;
+  if (!url || !token || !sessionsDir) throw new SessionError('Verify the endpoint first: PLANNER_ENDPOINT_URL, PLANNER_ENDPOINT_TOKEN and PLANNER_SESSIONS_DIR are required.');
+  const secrets = [token];
+  try {
+    const { chromium } = await import('playwright');
+    const { fixture } = await establishSessions({ url, token, sessionsDir, launch: () => chromium.launch(), log: console.log, onSecret: secret => { secrets.push(secret); mask(secret); } });
+    for (const value of sessionSecrets(sessionsDir)) mask(value);
+    const { preflightRoles } = await import('./planner-signed-in.mjs');
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    await preflightRoles({ root: path.resolve(here, '../..'), url, token, sessionsDir, fixture, log: console.log });
+    appendFileSync(process.env.GITHUB_ENV, `CLERK_FAPI=${fixture.frontendApi}\nCLERK_TESTING_TOKEN=${fixture.testingToken}\n`);
+    const { repairId, marker, brand, model } = fixture;
+    writeFileSync(process.env.PLANNER_FIXTURE_FILE, JSON.stringify({ repairId, marker, brand, model }));
+  } catch (error) {
+    removeSessions(sessionsDir);
+    throw new SessionError(scrub(error.message, secrets));
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) && process.argv[2] === 'establish') {
+  try {
+    await establish();
+  } catch (error) {
+    // The workflow sends stderr to a private file; this scrubbed line is the visible reason.
+    console.log(`::error::Disposable sign-in BLOCKED: ${error.message.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')}`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Disposable sign-in BLOCKED: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }

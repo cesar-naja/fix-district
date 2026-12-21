@@ -1,0 +1,72 @@
+name: Prepare the Planner browser runner
+description: >-
+  The browser side of the two-runner Planner, used by the credentialed Planner
+  job and by the fixture rehearsal so both run the same steps. Waits for the
+  isolated app's endpoint, resolves the tunnel hostname (with the DNS fallback),
+  verifies the endpoint is this run's app at the tested commit, then signs the
+  disposable customer and technician in through the tunnel and proves the
+  customer, technician and signed-out contexts through the trusted Playwright
+  MCP server. Requires HEAD_SHA and RUN_ID in the job environment and the
+  reviewed revision checked out. Session state stays in PLANNER_SESSIONS_DIR on
+  this runner; the caller must remove it, release the app and clear the DNS
+  entry in always() steps.
+
+inputs:
+  run-token:
+    description: The run token the gateway enforces.
+    required: true
+  github-token:
+    description: A read-only token that can download this run's artifacts.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set browser runner paths
+      shell: bash
+      run: |
+        {
+          printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/endpoint.json"
+          printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/manifest.json"
+          printf 'PLANNER_SESSIONS_DIR=%s\n' "$RUNNER_TEMP/planner-sessions"
+          printf 'PLANNER_FIXTURE_FILE=%s\n' "$RUNNER_TEMP/planner-fixture.json"
+          printf 'PLANNER_TUNNEL_HOSTS=%s\n' '*.trycloudflare.com'
+        } >> "$GITHUB_ENV"
+    - name: Mask the run token
+      shell: bash
+      run: echo "::add-mask::$RUN_TOKEN"
+      env:
+        RUN_TOKEN: ${{ inputs.run-token }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: lts/*
+    - shell: bash
+      run: npm ci
+    - name: Install Playwright Chromium
+      shell: bash
+      run: timeout 300 npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
+    - name: Wait for the isolated app's endpoint
+      shell: bash
+      run: |
+        for _ in $(seq 1 290); do
+          if gh run download "$GITHUB_RUN_ID" -n planner-endpoint -D "$RUNNER_TEMP/planner-endpoint" 2>/dev/null; then exit 0; fi
+          state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '[.jobs[] | select(.name | contains("Isolated app")) | .conclusion // "pending"] | first')"
+          case "$state" in failure|cancelled|skipped) echo "The isolated app job ended with $state; no endpoint exists." >&2; exit 1;; esac
+          sleep 5
+        done
+        echo 'Timed out waiting for the isolated app endpoint.' >&2
+        exit 1
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+    - name: Resolve the published tunnel hostname
+      shell: bash
+      run: node .github/scripts/planner-tunnel-dns.mjs configure-artifact
+    - name: Verify the endpoint is this run's app at the tested commit
+      shell: bash
+      run: node .github/scripts/planner-endpoint.mjs verify
+      env:
+        PHASE: pre
+        RUN_TOKEN: ${{ inputs.run-token }}
+    - name: Sign in the disposable customer and technician, and check all three contexts
+      shell: bash
+      run: timeout 480 node .github/scripts/planner-sessions.mjs establish 2> "$RUNNER_TEMP/planner-sessions.stderr"

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,10 +8,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { createGateway, IDENTITY_PATH, SETUP_PREFIX, TOKEN_HEADER } from './planner-endpoint.mjs';
-import { runBrowserCheck } from './planner-cross-runner.mjs';
-import { establishSessions, removeSessions, scrub, SessionError } from './planner-sessions.mjs';
-import { runSignedInCheck } from './planner-signed-in.mjs';
+import { createGateway, IDENTITY_PATH, SETUP_PREFIX, TOKEN_HEADER, verifyEndpoint } from './planner-endpoint.mjs';
+import { releaseApp, runBrowserCheck, stopsServing } from './planner-cross-runner.mjs';
+import { establishSessions, removeSessions, scrub, SessionError, sessionSecrets, validateFixture } from './planner-sessions.mjs';
+import { preflightRoles, runSignedInCheck } from './planner-signed-in.mjs';
+import { credentialLeak, fixtureContext, gateDecision } from './playwright-planner.mjs';
 import { publicAddresses, publishedTunnelUrl, tunnelHostname } from './planner-tunnel-dns.mjs';
 
 // LOCAL ONLY. Fixture app with fixture sign-in tickets, loopback HTTP, no Clerk,
@@ -34,14 +35,16 @@ async function until(check, what) {
 }
 
 // Stand-in for the setup side: same routes and shapes as e2e/planner/tunnel-setup/server.ts.
-function startSetupStub({ repairId = REPAIR_ID } = {}) {
+function startSetupStub({ repairId = REPAIR_ID, fixture = {} } = {}) {
   let n = 0;
+  const stub = { tickets: 0 };
   const server = http.createServer((req, res) => {
     const reply = (status, body) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
     if (req.method === 'GET' && req.url === '/fixture') {
-      return reply(200, { repairId, marker: MARKER, brand: 'Tunnel Fixture', model: `Model ${MARKER}`, description: 'Synthetic.', publishableKey: 'pk_test_dummy', frontendApi: 'dummy.clerk.accounts.dev', testingToken: 'testing-token-dummy-0001' });
+      return reply(200, { repairId, marker: MARKER, brand: 'Tunnel Fixture', model: `Model ${MARKER}`, description: 'Synthetic.', publishableKey: 'pk_test_dummy', frontendApi: 'dummy.clerk.accounts.dev', testingToken: 'testing-token-dummy-0001', ...fixture });
     }
     if (req.method === 'POST' && req.url === '/ticket') {
+      stub.tickets += 1;
       let body = '';
       req.on('data', chunk => { body += chunk; });
       req.on('end', () => reply(200, { ticket: `ticket-${JSON.parse(body).role}-${++n}` }));
@@ -49,18 +52,18 @@ function startSetupStub({ repairId = REPAIR_ID } = {}) {
     }
     reply(404, { error: 'not found' });
   });
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })));
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(Object.assign(stub, { server, port: server.address().port }))));
 }
 
-async function startStack({ repairId } = {}) {
+async function startStack({ repairId, fixture } = {}) {
   const appPort = await freePort();
   const app = spawn(process.execPath, [path.join(here, 'fixtures/planner/fixture-app.mjs')], { env: { PATH: process.env.PATH, PORT: String(appPort), FIXTURE_REPAIR_ID: REPAIR_ID, FIXTURE_MARKER: MARKER, FIXTURE_SIGNED_IN: 'true' }, stdio: 'ignore' });
   await until(async () => (await fetch(`http://127.0.0.1:${appPort}/`)).ok, 'the fixture app');
-  const setup = await startSetupStub({ repairId });
+  const setup = await startSetupStub({ repairId, fixture });
   const gateway = createGateway({ upstreamPort: appPort, setupPort: setup.port, token: TOKEN, sha: SHA, runId: RUN, onShutdown: () => { gateway.close(); gateway.closeAllConnections(); } });
   await new Promise(resolve => gateway.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${gateway.address().port}`;
-  return { url, stop: () => { app.kill(); setup.server.close(); setup.server.closeAllConnections(); gateway.close(); gateway.closeAllConnections(); } };
+  return { url, setup, stop: () => { app.kill(); setup.server.close(); setup.server.closeAllConnections(); gateway.close(); gateway.closeAllConnections(); } };
 }
 
 // The fixture's "Clerk": consume the single-use ticket to get a role cookie.
@@ -227,6 +230,121 @@ test('tunnel DNS fallback accepts the expected HTTPS endpoint and only public IP
   };
   assert.deepEqual(await publicAddresses(tunnelHostname(url), dnsReply), ['104.16.230.132']);
   await assert.rejects(publicAddresses(tunnelHostname(url), async () => Response.json({ Status: 3 })), /no usable IPv4 addresses/);
+});
+
+// The live Planner's browser side (planner-pilot). -----------------------------
+
+test('a fixture from the app runner that could inject into GITHUB_ENV or another host is refused before any ticket', { timeout: 60_000 }, async () => {
+  assert.deepEqual(Object.keys(validateFixture({ repairId: 'r1', marker: 'm1', brand: 'B', model: 'M', frontendApi: 'x.clerk.accounts.dev', testingToken: 'tok-12345678', extra: 'dropped' })).sort(), ['brand', 'frontendApi', 'marker', 'model', 'repairId', 'testingToken']);
+  for (const fixture of [
+    { testingToken: 'tok-12345678\nNODE_OPTIONS=--require=/tmp/x' },
+    { frontendApi: 'evil.example.test' },
+    { frontendApi: 'x.clerk.accounts.dev\nPATH=/tmp' },
+    { repairId: '../../etc/passwd' },
+    { model: 'Model `rm`' },
+  ]) {
+    const stack = await startStack({ fixture });
+    const sessionsDir = tempDir();
+    removeSessions(sessionsDir);
+    try {
+      await assert.rejects(
+        establishSessions({ url: stack.url, token: TOKEN, sessionsDir, launch: () => chromium.launch(), ...fixtureOptions }),
+        error => error instanceof SessionError && /invalid fixture/.test(error.message),
+        JSON.stringify(fixture),
+      );
+      assert.equal(stack.setup.tickets, 0, 'no sign-in ticket is requested');
+      assert.ok(!existsSync(sessionsDir), 'no session state is created');
+    } finally { stack.stop(); }
+  }
+});
+
+test('preflight: customer and technician contexts are signed in, a fresh context is signed out; a wrong or missing role fails', { timeout: 240_000 }, async () => {
+  const stack = await startStack();
+  const sessionsDir = tempDir();
+  const secrets = [];
+  try {
+    const { fixture } = await establishSessions({ url: stack.url, token: TOKEN, sessionsDir, launch: () => chromium.launch(), ...fixtureOptions, onSecret: secret => secrets.push(secret) });
+    assert.deepEqual(secrets, ['testing-token-dummy-0001', 'ticket-customer-1', 'ticket-technician-2'], 'every short-lived credential is offered for masking');
+    assert.ok(sessionSecrets(sessionsDir).includes(TOKEN), 'session values include the host-scoped run token cookie');
+    const lines = [];
+    const passed = await preflightRoles({ root, url: stack.url, token: TOKEN, sessionsDir, fixture, log: line => lines.push(line) });
+    assert.deepEqual(passed, ['customer context is signed in', 'technician context is signed in', 'signed-out context is sent to sign in']);
+    assert.ok(!lines.join('\n').includes(TOKEN));
+    // Swapped state: the "technician" project holds the customer session. /technician renders
+    // Access denied at the same URL, so the URL alone would not catch it.
+    copyFileSync(path.join(sessionsDir, 'customer.json'), path.join(sessionsDir, 'technician.json'));
+    await assert.rejects(preflightRoles({ root, url: stack.url, token: TOKEN, sessionsDir, fixture }), /^Error: The technician context could not open \/technician\.$/);
+    rmSync(path.join(sessionsDir, 'customer.json'));
+    await assert.rejects(preflightRoles({ root, url: stack.url, token: TOKEN, sessionsDir, fixture }), { message: 'Playwright MCP failed during planner_setup_page.' });
+  } finally { stack.stop(); removeSessions(sessionsDir); }
+});
+
+function establishCommand(env) {
+  const temp = mkdtempSync(path.join(tmpdir(), 'planner-establish-'));
+  const files = { GITHUB_ENV: path.join(temp, 'env'), GITHUB_STEP_SUMMARY: path.join(temp, 'summary'), PLANNER_FIXTURE_FILE: path.join(temp, 'fixture.json') };
+  writeFileSync(files.GITHUB_ENV, '');
+  return new Promise(resolve => {
+    const child = spawn(process.execPath, [path.join(here, 'planner-sessions.mjs'), 'establish'], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...files, ...env } });
+    let stdout = ''; let stderr = '';
+    child.stdout.on('data', d => { stdout += d; }); child.stderr.on('data', d => { stderr += d; });
+    child.on('close', status => resolve({ status, stdout, stderr, githubEnv: readFileSync(files.GITHUB_ENV, 'utf8'), fixtureWritten: existsSync(files.PLANNER_FIXTURE_FILE) }));
+  });
+}
+
+test('establish command: a refused sign-in or a missing endpoint blocks, exports nothing and leaves no state', { timeout: 120_000 }, async () => {
+  const stack = await startStack();
+  try {
+    const sessionsDir = tempDir();
+    const refused = await establishCommand({ PLANNER_ENDPOINT_URL: stack.url, PLANNER_ENDPOINT_TOKEN: 'w'.repeat(64), PLANNER_SESSIONS_DIR: sessionsDir });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stdout, /::error::Disposable sign-in BLOCKED: The setup side answered GET \/fixture with HTTP 401\./);
+    assert.ok(!refused.stdout.includes('w'.repeat(64)), 'the token is not printed');
+    assert.equal(refused.githubEnv, '');
+    assert.ok(!refused.fixtureWritten);
+    assert.ok(!existsSync(sessionsDir));
+    assert.equal(stack.setup.tickets, 0);
+
+    const unavailable = await establishCommand({ PLANNER_ENDPOINT_URL: `http://127.0.0.1:${await freePort()}`, PLANNER_ENDPOINT_TOKEN: TOKEN, PLANNER_SESSIONS_DIR: tempDir() });
+    assert.equal(unavailable.status, 1);
+    assert.match(unavailable.stdout, /Disposable sign-in BLOCKED/);
+    assert.equal(unavailable.githubEnv, '');
+
+    const unverified = await establishCommand({ PLANNER_SESSIONS_DIR: tempDir() });
+    assert.equal(unverified.status, 1);
+    assert.match(unverified.stdout, /Verify the endpoint first/);
+  } finally { stack.stop(); }
+});
+
+test('pilot rehearsal (local): gate, verified endpoint, both roles and signed-out, credential scan, cleanup', { timeout: 300_000 }, async () => {
+  const green = { stats: { expected: 4, unexpected: 0, flaky: 0, skipped: 0 }, errors: [] };
+  const checks = { baseline: 'success', regression: 'success', outcome: 'success', report: green, sha: SHA };
+  // Failed regression and stale head are blocked; passing checks at the current head may request approval.
+  assert.equal(gateDecision({ ...checks, regression: 'failure', outcome: 'failure', currentSha: SHA }).eligible, false);
+  assert.equal(gateDecision({ ...checks, currentSha: 'f'.repeat(40) }).eligible, false);
+  assert.equal(gateDecision({ ...checks, currentSha: SHA }).eligible, true);
+
+  const stack = await startStack();
+  const sessionsDir = tempDir();
+  const descriptor = { url: stack.url, sha: SHA, runId: RUN };
+  const manifest = { sha: SHA, files: [] };
+  try {
+    await verifyEndpoint({ url: stack.url, token: TOKEN, sha: SHA, runId: RUN, allowLoopback: true });
+    await assert.rejects(verifyEndpoint({ url: `http://127.0.0.1:${await freePort()}`, token: TOKEN, sha: SHA, runId: RUN, allowLoopback: true }), /endpoint is unavailable/);
+    const { fixture } = await establishSessions({ url: stack.url, token: TOKEN, sessionsDir, launch: () => chromium.launch(), ...fixtureOptions });
+    assert.equal((await preflightRoles({ root, url: stack.url, token: TOKEN, sessionsDir, fixture })).length, 3);
+    // A plan quoting any session value is refused; a clean plan is not.
+    const values = sessionSecrets(sessionsDir);
+    assert.ok(values.length >= 2);
+    for (const value of values) assert.equal(credentialLeak(`seen ${value}`, values), true);
+    assert.equal(credentialLeak('A clean plan.', values), false);
+    assert.match(fixtureContext(fixture), new RegExp(`ID \`${REPAIR_ID}\``));
+  } finally { removeSessions(sessionsDir); }
+  try {
+    assert.ok(!existsSync(sessionsDir), 'session state is removed');
+    await releaseApp({ descriptor, manifest, sha: SHA, runId: RUN, token: TOKEN, allowLoopback: true });
+    assert.equal(await stopsServing({ url: stack.url, timeoutMs: 20_000 }), 'ECONNREFUSED');
+    await assert.rejects(verifyEndpoint({ url: stack.url, token: TOKEN, sha: SHA, runId: RUN, allowLoopback: true }), /endpoint is unavailable/, 'post-run verification fails once the app is released');
+  } finally { stack.stop(); }
 });
 
 // The workflow's shape. -------------------------------------------------------

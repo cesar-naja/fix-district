@@ -13,11 +13,7 @@ const SEEDS = {
 
 const pageUrl = text => /Page URL: (\S+)/.exec(text)?.[1] ?? '';
 
-export async function runSignedInCheck({ root, url, token, sessionsDir, fixture, log = () => {} }) {
-  const { repairId, marker, brand, model } = fixture;
-  const passed = [];
-  const pass = name => { passed.push(name); log(`ok: ${name}`); };
-  const must = (condition, message) => { if (!condition) throw new Error(message); };
+function rolesClient({ root, url, token, sessionsDir, fixture }) {
   const mcp = mcpClient({
     root,
     env: {
@@ -33,6 +29,48 @@ export async function runSignedInCheck({ root, url, token, sessionsDir, fixture,
       throw new Error('Playwright MCP failed during ' + name + '.');
     }
   }
+  return { mcp, browserTool };
+}
+
+/**
+ * Before the live Planner starts: each Playwright project the Planner may use
+ * opens in its own context through the trusted seeds, as the right role, and a
+ * signed-out visitor is sent to sign in. It needs no feature-specific page, so
+ * it holds for any story.
+ */
+export async function preflightRoles({ root, url, token, sessionsDir, fixture, log = () => {} }) {
+  const passed = [];
+  const pass = name => { passed.push(name); log(`ok: ${name}`); };
+  const { mcp, browserTool } = rolesClient({ root, url, token, sessionsDir, fixture });
+  const landedOn = text => { const landed = pageUrl(text); return landed ? new URL(landed).pathname : ''; };
+  try {
+    try { await mcp.start(); } catch { throw new Error('Could not start the Planner Playwright MCP server.'); }
+    for (const role of ['customer', 'technician']) {
+      const page = await browserTool('planner_setup_page', { project: role, seedFile: SEEDS[role] });
+      if (landedOn(page) !== `/${role}` || /heading "Access denied"/.test(page)) throw new Error(`The ${role} context could not open /${role}.`);
+      // The app sends each signed-in user from /dashboard to their own role's home.
+      await browserTool('browser_navigate', { url: new URL('/dashboard', url).href });
+      const home = landedOn(await browserTool('browser_snapshot'));
+      if (home !== `/${role}`) throw new Error(`The ${role} context is signed in as another role (/dashboard led to ${home || 'an unknown page'}).`);
+      pass(`${role} context is signed in`);
+    }
+    await browserTool('planner_setup_page', { project: 'chromium', seedFile: SEEDS.chromium });
+    await browserTool('browser_navigate', { url: new URL('/customer', url).href });
+    const landed = landedOn(await browserTool('browser_snapshot'));
+    if (!landed.startsWith('/sign-in')) throw new Error(`The signed-out context was not sent to sign in (landed on ${landed || 'an unknown page'}).`);
+    pass('signed-out context is sent to sign in');
+  } finally {
+    mcp.stop();
+  }
+  return passed;
+}
+
+export async function runSignedInCheck({ root, url, token, sessionsDir, fixture, log = () => {} }) {
+  const { repairId, marker, brand, model } = fixture;
+  const passed = [];
+  const pass = name => { passed.push(name); log(`ok: ${name}`); };
+  const must = (condition, message) => { if (!condition) throw new Error(message); };
+  const { mcp, browserTool } = rolesClient({ root, url, token, sessionsDir, fixture });
   const open = async pathname => {
     await browserTool('browser_navigate', { url: new URL(pathname, url).href });
     return browserTool('browser_snapshot');
