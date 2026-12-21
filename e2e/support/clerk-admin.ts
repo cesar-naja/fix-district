@@ -63,6 +63,24 @@ export function createClerkTestUsers(config: E2EConfig) {
       return { userId: user.id, email, role };
     },
 
+    /**
+     * A short-lived, single-use sign-in ticket for a user THIS instance created.
+     * It lets a browser on another machine sign in without ever holding the
+     * Clerk secret key. Never log it.
+     */
+    async signInTicket(userId: string): Promise<string> {
+      if (!created.includes(userId)) {
+        throw new E2ESafetyError("Sign-in tickets are issued only for users this run created.");
+      }
+      const token = await client.signInTokens.createSignInToken({ userId, expiresInSeconds: 60 });
+      return token.token;
+    },
+
+    /** A Clerk Testing Token (bypasses bot protection for tests). Never log it. */
+    async testingToken(): Promise<string> {
+      return (await client.testingTokens.createTestingToken()).token;
+    },
+
     /** Deletes the users this instance created, after confirming their tag. */
     async deleteCreated(): Promise<void> {
       const failures: string[] = [];

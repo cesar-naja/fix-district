@@ -1,0 +1,142 @@
+name: Open a run-scoped Planner tunnel
+description: >-
+  Opens a Cloudflare quick tunnel to the run-scoped gateway on GATEWAY_PORT,
+  waits until it serves the expected gateway identity (commit and run), and
+  exports PLANNER_ENDPOINT_URL. Requires HEAD_SHA, RUN_ID and GATEWAY_PORT in
+  the job environment and a cloudflared binary at $RUNNER_TEMP/cloudflared. The
+  quick tunnel needs no account or credential; the run token is the only access
+  control. The connector is started without the token in its environment.
+
+inputs:
+  run-token:
+    description: The run token the gateway enforces (masked by the caller).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Open the tunnel to the gateway
+      id: tunnel
+      shell: bash
+      run: |
+        compare_dns() {
+          local hostname="$1" addresses answer summary
+          echo "DNS comparison for $hostname while cloudflared is still running."
+          if addresses="$(timeout 3 getent ahostsv4 "$hostname" | awk '!seen[$1]++ {print $1}')" && [ -n "$addresses" ]; then
+            printf 'Runner resolver IPv4 addresses:\n%s\n' "$addresses"
+          else
+            echo 'Runner resolver returned no IPv4 addresses or timed out.'
+          fi
+          if answer="$(curl --fail --silent --show-error --connect-timeout 2 --max-time 4 \
+              --get --data-urlencode "name=$hostname" --data-urlencode 'type=A' https://dns.google/resolve)" &&
+              summary="$(jq --exit-status --raw-output \
+                'select(.Status | type == "number") | "status=\(.Status), IPv4 addresses=\([.Answer[]? | select(.type == 1) | .data] | join(", "))"' <<< "$answer")"; then
+            echo "Google Public DNS: $summary"
+          else
+            echo 'Google Public DNS lookup failed or returned an invalid response.'
+          fi
+        }
+
+        open_tunnel() {
+          local startup="$1" prefix="$RUNNER_TEMP/cloudflared-$1" url='' status exit_code curl_exit deadline
+          local readiness_seconds=75 probe=0 next_dns_check=0
+          env -u RUN_TOKEN nohup "$RUNNER_TEMP/cloudflared" tunnel --no-autoupdate \
+            --url "http://127.0.0.1:$GATEWAY_PORT" --logfile "$prefix.log" > /dev/null 2>"$prefix.stderr" &
+          connector_pid=$!
+          for _ in $(seq 1 25); do
+            if ! kill -0 "$connector_pid" 2>/dev/null; then
+              exit_code=0
+              wait "$connector_pid" || exit_code=$?
+              echo "Tunnel startup $startup: cloudflared exited with code $exit_code before reporting a URL." >&2
+              return 1
+            fi
+            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$prefix.log" 2>/dev/null | head -1 || true)"
+            if [ -n "$url" ]; then break; fi
+            sleep 1
+          done
+          if [ -z "$url" ]; then
+            echo "Tunnel startup $startup: cloudflared did not report a URL within 25 seconds." >&2
+            return 1
+          fi
+          # Keep the hostname while the connector registers and its DNS record becomes reachable.
+          deadline=$((SECONDS + readiness_seconds))
+          while (( SECONDS < deadline )); do
+            probe=$((probe + 1))
+            curl_exit=0
+            if ! kill -0 "$connector_pid" 2>/dev/null; then
+              exit_code=0
+              wait "$connector_pid" || exit_code=$?
+              echo "Tunnel startup $startup: cloudflared exited with code $exit_code before serving the gateway." >&2
+              return 1
+            fi
+            if status="$(curl --silent --show-error --connect-timeout 3 --max-time 5 \
+                --output "$RUNNER_TEMP/tunnel-health.json" --write-out '%{http_code}' \
+                -H "x-planner-token: $RUN_TOKEN" "$url/__planner/identity")"; then
+              if [ "$status" = 200 ] && jq --exit-status --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+                  '.service == "planner-endpoint" and .sha == $sha and .runId == $run' "$RUNNER_TEMP/tunnel-health.json" > /dev/null 2>&1; then
+                echo "PLANNER_ENDPOINT_URL=$url" >> "$GITHUB_ENV"
+                echo 'Tunnel is serving.'
+                return 0
+              fi
+              if [ "$status" = 530 ] && grep -Eq '\b1033\b' "$RUNNER_TEMP/tunnel-health.json"; then
+                echo "Tunnel startup $startup, probe $probe: HTTP 530 (Cloudflare error 1033)."
+              elif [ "$status" = 200 ]; then
+                echo "Tunnel startup $startup, probe $probe: HTTP 200 with an unexpected gateway identity."
+              else
+                echo "Tunnel startup $startup, probe $probe: HTTP $status."
+              fi
+            else
+              curl_exit=$?
+              echo "Tunnel startup $startup, probe $probe: curl exited with code $curl_exit."
+              if [ "$curl_exit" = 6 ] && (( SECONDS >= next_dns_check )); then
+                next_dns_check=$((SECONDS + 15))
+                node .github/scripts/planner-tunnel-dns.mjs configure "$url" ||
+                  echo 'DNS fallback did not find a usable address yet.'
+              fi
+            fi
+            sleep 2
+          done
+          if [ "$curl_exit" = 6 ] && kill -0 "$connector_pid" 2>/dev/null; then
+            compare_dns "${url#https://}"
+          fi
+          echo "Tunnel startup $startup: the tunnel did not serve the expected gateway identity within $readiness_seconds seconds." >&2
+          return 1
+        }
+
+        for startup in 1 2; do
+          if open_tunnel "$startup"; then exit 0; fi
+          kill "$connector_pid" 2>/dev/null || true
+          for _ in 1 2 3; do
+            if ! kill -0 "$connector_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          kill -KILL "$connector_pid" 2>/dev/null || true
+          wait "$connector_pid" 2>/dev/null || true
+          if [ "$startup" = 1 ]; then
+            echo 'Retrying tunnel startup once.'
+            sleep 2
+          fi
+        done
+        exit 1
+      env:
+        RUN_TOKEN: ${{ inputs.run-token }}
+    - name: Show sanitized connector diagnostics
+      if: ${{ failure() && steps.tunnel.outcome == 'failure' }}
+      shell: bash
+      run: |
+        node --input-type=module <<'NODE'
+        import { existsSync, readFileSync } from 'node:fs';
+        import path from 'node:path';
+
+        const token = process.env.RUN_TOKEN;
+        for (const filename of ['cloudflared-1.log', 'cloudflared-1.stderr', 'cloudflared-2.log', 'cloudflared-2.stderr']) {
+          const log = path.join(process.env.RUNNER_TEMP, filename);
+          if (!existsSync(log)) continue;
+          const excerpt = readFileSync(log, 'utf8').trimEnd().split(/\r?\n/).slice(-25).join('\n');
+          if (!excerpt) continue;
+          console.log(filename);
+          console.log(token ? excerpt.replaceAll(token, '[redacted]') : excerpt);
+        }
+        NODE
+      env:
+        RUN_TOKEN: ${{ inputs.run-token }}
