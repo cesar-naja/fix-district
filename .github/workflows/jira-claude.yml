@@ -193,10 +193,9 @@ jobs:
           PR: ${{ needs.draft-pr.outputs.pr }}
         run: gh pr comment "$PR" --body-file "$RUNNER_TEMP/test-comment.md"
 
-  # Keep the live Planner off (PLAYWRIGHT_PLANNER_ENABLED stays unset). The
-  # generated app now runs in a separate credential-free job and the Planner in
-  # a trusted one, but the tunnel between them does not exist yet, so a live run
-  # would fail closed. See .github/JIRA-CLAUDE.md "Planner isolation".
+  # Keep the live Planner off (PLAYWRIGHT_PLANNER_ENABLED stays unset) until the
+  # manual pilot (planner-pilot.yml) has produced a reviewed plan for one story.
+  # See .github/JIRA-CLAUDE.md "Planner pilot".
   # When enabled and both checks pass, wait for Start Planner approval before
   # drafting a coverage plan for the exact tested commit. The handoff stops
   # for human review. It never changes tests.

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  acceptanceCriteria, agentBody, allowedTools, checkPlan, gateDecision, mcpConfig, planComment, planPath, plannerPrompt, remoteMcpConfig,
+  acceptanceCriteria, agentBody, allowedTools, captureTestEvidence, checkPlan, CI_EXCLUDED_TOOLS, ciAllowedTools, ciDisallowedTools, credentialLeak, fixtureContext,
+  gateDecision, mcpConfig, planComment, planPath, plannerPrompt, REMOTE_SEEDS, remoteMcpConfig,
 } from './playwright-planner.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +48,7 @@ function runGate(env) {
       PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: path.join(temp, 'summary'),
       GITHUB_SERVER_URL: 'https://github.test', GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '9', HEAD_SHA: SHA, RESULTS_DIR: results,
       BASELINE_RESULT: env.baseline, REGRESSION_RESULT: env.regression, REGRESSION_OUTCOME: env.outcome,
+      ...(env.current !== undefined ? { CURRENT_HEAD_SHA: env.current } : {}),
     },
   });
   assert.equal(run.status, 0, run.stderr);
@@ -86,32 +88,210 @@ test('workflow wiring: approval follows the gate, and nothing runs before approv
   // The live workflow keeps its default-branch restriction.
   assert.match(workflow('jira-claude.yml').jobs.implement.if, /github\.ref_name == github\.event\.repository\.default_branch/);
   assert.deepEqual([].concat(jobs.inputs.needs), ['start']);
-  assert.deepEqual([].concat(jobs.plan.needs).sort(), ['inputs', 'start']);
-  // The job that runs generated code has no write permission, no OIDC, and no Jira secrets.
-  assert.deepEqual(jobs.plan.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual([].concat(jobs.token.needs), ['inputs']);
+  assert.deepEqual([].concat(jobs.plan.needs).sort(), ['inputs', 'token']);
+  // The gate and both later jobs check that the PR head is still the tested commit.
+  const gateStep = jobs.gate.steps.find(step => step.id === 'gate');
+  assert.equal(gateStep.env.CURRENT_HEAD_SHA, '${{ steps.current.outputs.sha }}');
+  for (const job of [jobs.inputs, jobs.plan]) assert.ok(job.steps.some(step => /playwright-planner\.mjs head/.test(step.run ?? '')));
+  const inputOrder = jobs.inputs.steps.map(step => step.name ?? '');
+  assert.ok(inputOrder.indexOf('Confirm the PR head is still the tested commit') < inputOrder.indexOf('Read Jira acceptance criteria and the Planner definition'));
+  // The credentialed job: no write permission, no OIDC, no Jira secrets.
+  assert.deepEqual(jobs.plan.permissions, { contents: 'read', actions: 'read', 'pull-requests': 'read' });
   assert.equal(caller.permissions.actions, jobs.plan.permissions.actions);
-  for (const job of [jobs.app, jobs.plan]) {
-    assert.doesNotMatch(JSON.stringify(job.env), /\brunner\./);
-  }
+  assert.doesNotMatch(JSON.stringify(jobs.plan.env), /\brunner\./);
   assert.doesNotMatch(JSON.stringify(jobs.plan), /JIRA_/);
   // Isolation: the credentialed job never checks out or installs the generated commit...
   const plan = JSON.stringify(jobs.plan);
   assert.doesNotMatch(plan, /"ref":"\$\{\{ inputs\.head_sha \}\}/);
   assert.match(plan, /"ref":"\$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(plan, /temporary-clerk-app|emulators|next (build|start)|E2E_CLERK/);
-  // ...and the job that runs the generated app holds no secret and no write or OIDC permission.
+  // ...and the generated app runs in planner-app.yml with the run token as its only secret.
+  assert.equal(jobs.app.uses, './.github/workflows/planner-app.yml');
+  assert.deepEqual(Object.keys(jobs.app.secrets), ['RUN_TOKEN']);
   assert.deepEqual(jobs.app.permissions, { contents: 'read' });
-  assert.doesNotMatch(JSON.stringify(jobs.app), /secrets\.|ANTHROPIC|claude-code-action|github\.token|id-token/);
-  assert.match(JSON.stringify(jobs.app), /"ref":"\$\{\{ inputs\.head_sha \}\}/);
-  assert.deepEqual([].concat(jobs.app.needs), ['start']);
+  assert.deepEqual([].concat(jobs.app.needs).sort(), ['inputs', 'token']);
   assert.ok(![].concat(jobs.plan.needs).includes('app'), 'plan runs beside the app, not after it');
   const order = jobs.plan.steps.map(step => step.name ?? '');
   const at = name => order.findIndex(step => step.includes(name));
-  assert.ok(at('Verify the endpoint') > -1 && at('Verify the endpoint') < at('Draft the coverage plan'));
+  assert.equal(jobs.plan.steps[at('sign in the disposable roles')].uses, './.github/actions/planner-browser');
+  assert.ok(at('sign in the disposable roles') < at('Confirm the PR head') && at('Confirm the PR head') < at('Draft the coverage plan'));
   assert.ok(at('Re-verify') > at('Draft the coverage plan') && at('Re-verify') < at('Check the plan'));
-  assert.match(JSON.stringify(jobs.app.steps), /planner-endpoint\.mjs tunnel/);
-  // The live path stays disabled by default.
+  // Session state is scanned by the check, then removed; the app and DNS entry are always released.
+  const cleanup = jobs.plan.steps[at('Remove session state')];
+  assert.equal(cleanup.if, '${{ always() }}');
+  assert.match(cleanup.run, /rm -rf "\$PLANNER_SESSIONS_DIR"[\s\S]*planner-endpoint\.mjs shutdown[\s\S]*planner-tunnel-dns\.mjs clear/);
+  assert.ok(at('Check the plan') < at('Remove session state') && at('Remove session state') < order.findIndex((_, i) => jobs.plan.steps[i].id === 'upload'));
+  const upload = jobs.plan.steps.findIndex(step => step.id === 'upload');
+  assert.equal(jobs.plan.steps[upload].if, '${{ success() }}');
+  assert.match(jobs.plan.steps[upload - 1].run, /playwright-planner\.mjs head/);
+  assert.ok(at('Preserve Claude Code failure status') < upload);
+  assert.ok(at('test evidence available read-only') < at('Draft the coverage plan'));
+  assert.ok(jobs.inputs.steps.some(step => /playwright-planner\.mjs evidence/.test(step.run ?? '')));
+  const claude = jobs.plan.steps[at('Draft the coverage plan')];
+  assert.match(claude.with.claude_args, /--disallowedTools "\$\{\{ steps\.prompt\.outputs\.disallowed \}\}"/);
+  assert.equal(claude['timeout-minutes'], 45);
+  // The live Jira path stays disabled by default.
   assert.match(workflow('jira-claude.yml').jobs.planner.if, /vars\.PLAYWRIGHT_PLANNER_ENABLED == 'true'/);
+});
+
+test('isolated app workflow: PR #12 layout, trusted helpers, generated app, always-cleanup', { skip: !YAML && 'yaml package unavailable' }, () => {
+  const text = readFileSync(path.join(root, '.github/workflows/planner-app.yml'), 'utf8');
+  const { jobs, on } = YAML.parse(text);
+  const app = jobs.app;
+  assert.deepEqual(Object.keys(on), ['workflow_call']);
+  assert.deepEqual(Object.keys(on.workflow_call.secrets), ['RUN_TOKEN']);
+  assert.deepEqual(app.permissions, { contents: 'read' });
+  const code = JSON.stringify(app);
+  assert.doesNotMatch(code.replace(/secrets\.RUN_TOKEN/g, ''), /secrets\.|ANTHROPIC|JIRA|claude-code-action|github\.token|id-token/);
+  // Trusted helpers at the workspace root, the tested commit in app/.
+  const checkouts = app.steps.filter(step => step.uses?.startsWith('actions/checkout'));
+  assert.deepEqual(checkouts.map(step => [step.with.ref, step.with.path]), [['${{ github.sha }}', undefined], ['${{ inputs.head_sha }}', 'app']]);
+  const names = app.steps.map(step => step.name ?? '');
+  const at = fragment => names.findIndex(name => name.includes(fragment));
+  assert.equal(app.steps[at("Record the tested commit's test files")]['working-directory'], 'app');
+  assert.ok(at('Start the run-scoped gateway') < at('Provision temporary Clerk') && at('Open the tunnel') < at('Provision temporary Clerk'));
+  assert.equal(app.steps[at('Open the tunnel')].uses, './.github/actions/open-planner-tunnel');
+  assert.equal(app.steps[at('Provision temporary Clerk')].uses, './.github/actions/temporary-clerk-app');
+  assert.match(app.steps[at('Use the reviewed disposable sign-in setup')].run, /cp -R e2e\/planner\/tunnel-setup app\/e2e\/planner\/tunnel-setup/);
+  const isolation = app.steps[at('Isolate the tested checkout')];
+  assert.match(isolation.run, /chmod 700 "\$GITHUB_WORKSPACE" "\$RUNNER_TEMP"/);
+  assert.match(isolation.run, /sudo -n -u planner-app \/usr\/bin\/env -i[\s\S]*npm ci/);
+  assert.match(app.steps[at('Start the app, emulator')].run, /sudo -n -u planner-app \/usr\/bin\/env -i/);
+  assert.doesNotMatch(app.steps[at('Start the app, emulator')].run, /RUN_TOKEN|GITHUB_ENV|GITHUB_TOKEN/);
+  assert.match(app.steps[at('Start the app, emulator')].run, /tunnel-setup\.config\.ts/);
+  // The setup side outlasts the hold, so the users exist for the whole Planner session.
+  const setupMinutes = Number(/PLANNER_SETUP_MINUTES=(\d+)/.exec(app.steps[at('Start the app, emulator')].run)[1]);
+  const holdMinutes = Number(/HOLD_MINUTES=(\d+)/.exec(app.steps[at('Keep the app up')].run)[1]);
+  assert.ok(setupMinutes > holdMinutes, `${setupMinutes} > ${holdMinutes}`);
+  assert.match(code, /grep -rqF -- \\"\$RUN_TOKEN\\"/);
+  const uploads = app.steps.filter(step => step.uses?.startsWith('actions/upload-artifact'));
+  assert.equal(uploads.length, 1);
+  assert.doesNotMatch(uploads[0].with.path, /private|descriptor|setup/);
+  const cleanup = app.steps.at(-1);
+  assert.equal(cleanup.if, '${{ always() }}');
+  assert.match(cleanup.run, /touch "\$DONE_FILE"[\s\S]*pkill -f cloudflared[\s\S]*planner-tunnel-dns\.mjs clear[\s\S]*setup_status/);
+  assert.doesNotMatch(text, /tail[^\n]*setup\.log/);
+});
+
+test('browser action: verify before sign-in, sign-in before anything else, stderr kept private', { skip: !YAML && 'yaml package unavailable' }, () => {
+  const action = YAML.parse(readFileSync(path.join(root, '.github/actions/planner-browser/action.yml'), 'utf8'));
+  const names = action.runs.steps.map(step => step.name ?? step.run ?? step.uses);
+  const at = fragment => names.findIndex(name => name.includes(fragment));
+  assert.ok(at('Wait for the isolated app') < at('Resolve the published tunnel hostname'));
+  assert.ok(at('Resolve the published tunnel hostname') < at('Verify the endpoint'));
+  assert.ok(at('Verify the endpoint') < at('Sign in the disposable customer'));
+  assert.equal(at('Sign in the disposable customer'), names.length - 1);
+  assert.match(action.runs.steps.at(-1).run, /planner-sessions\.mjs establish 2> "\$RUNNER_TEMP\/planner-sessions\.stderr"/);
+  assert.match(action.runs.steps[0].run, /PLANNER_TUNNEL_HOSTS=%s\\n' '\*\.trycloudflare\.com'/);
+  assert.doesNotMatch(JSON.stringify(action), /temporary-clerk-app|E2E_CLERK|CLERK_SECRET|ANTHROPIC|JIRA/);
+});
+
+test('pilot workflow: manual, default branch only, both checks at the recorded head, then the Planner', { skip: !YAML && 'yaml package unavailable' }, () => {
+  const text = readFileSync(path.join(root, '.github/workflows/planner-pilot.yml'), 'utf8');
+  const pilot = YAML.parse(text);
+  assert.deepEqual(Object.keys(pilot.on), ['workflow_dispatch']);
+  assert.deepEqual(Object.keys(pilot.on.workflow_dispatch.inputs).sort(), ['issue_key', 'pr_number']);
+  assert.deepEqual(pilot.permissions, { contents: 'read' });
+  assert.doesNotMatch(text.replace(/^\s*#.*$/gm, ''), /PLAYWRIGHT_PLANNER_ENABLED|generator/i);
+  const { jobs } = pilot;
+  assert.equal(jobs.resolve.if, 'github.ref_name == github.event.repository.default_branch');
+  assert.deepEqual(jobs.resolve.permissions, { contents: 'read', 'pull-requests': 'read' });
+  assert.match(JSON.stringify(jobs.resolve), /planner-pilot\.mjs resolve/);
+  const head = '${{ needs.resolve.outputs.head_sha }}';
+  assert.equal(jobs.baseline.uses, './.github/workflows/baseline.yml');
+  assert.equal(jobs.baseline.with.head_sha, head);
+  assert.equal(jobs.regression.uses, './.github/workflows/clerk-isolation-regression.yml');
+  assert.equal(jobs.regression.with.head_sha, head);
+  assert.deepEqual(jobs.regression.needs, ['resolve', 'baseline']);
+  assert.equal(jobs.planner.uses, './.github/workflows/playwright-planner.yml');
+  assert.equal(jobs.planner.with.head_sha, head);
+  assert.equal(jobs.planner.with.baseline_result, '${{ needs.baseline.result }}');
+  assert.equal(jobs.planner.with.regression_result, '${{ needs.regression.result }}');
+  assert.equal(jobs.planner.with.regression_outcome, '${{ needs.regression.outputs.outcome }}');
+  assert.match(jobs.planner.if, /needs\.resolve\.result == 'success'/);
+  assert.deepEqual(Object.keys(jobs.planner.secrets).sort(), ['ANTHROPIC_API_KEY', 'JIRA_API_TOKEN', 'JIRA_EMAIL']);
+  // Secrets go only to the reusable Planner, never to the PR check or the generated-code checks.
+  for (const name of ['resolve', 'baseline', 'regression']) assert.doesNotMatch(JSON.stringify(jobs[name]), /secrets\./);
+});
+
+test('pilot rehearsal: fixture only, real gate and approval, the live app workflow and browser action', { skip: !YAML && 'yaml package unavailable' }, () => {
+  const text = readFileSync(path.join(root, '.github/workflows/planner-pilot-fixture.yml'), 'utf8');
+  const { jobs, on, permissions } = YAML.parse(text);
+  const code = text.replace(/^\s*#.*$/gm, '');
+  assert.deepEqual(Object.keys(on).sort(), ['pull_request', 'workflow_dispatch']);
+  assert.deepEqual(permissions, { contents: 'read' });
+  assert.doesNotMatch(code, /secrets\.|JIRA_|ANTHROPIC|claude-code-action|id-token|PLAYWRIGHT_PLANNER_ENABLED|planner-pilot\.yml|jira-claude/i);
+  assert.ok(!Object.values(jobs).some(job => job.uses === './.github/workflows/playwright-planner.yml'), 'the rehearsal never calls the credentialed Planner');
+  assert.match(jobs.gate.if, /fix\/planner-jira-pilot/);
+  const gate = jobs.gate.steps.map(step => step.name ?? '');
+  for (const name of ['A failed regression is blocked', 'A stale PR head is blocked, even with passing checks', 'Passing checks at the current head are eligible']) assert.ok(gate.includes(name), name);
+  assert.equal(jobs.start.uses, './.github/workflows/planner-start.yml');
+  assert.match(jobs.start.if, /needs\.gate\.outputs\.eligible == 'true'/);
+  assert.deepEqual([].concat(jobs.token.needs), ['start']);
+  assert.equal(jobs.app.uses, './.github/workflows/planner-app.yml');
+  assert.deepEqual(Object.keys(jobs.app.secrets), ['RUN_TOKEN']);
+  const browser = jobs.browser.steps.map(step => step.name ?? '');
+  assert.equal(jobs.browser.steps[browser.indexOf('Verify the endpoint and sign in the disposable roles')].uses, './.github/actions/planner-browser');
+  for (const name of ['An unavailable endpoint blocks the handoff and exports nothing', 'A refused sign-in leaves no session state and exports nothing', 'A stale PR head stops the Planner', 'The plan check refuses real session values', 'The endpoint stops serving after cleanup']) assert.ok(browser.includes(name), name);
+  assert.equal(jobs.browser.steps[browser.indexOf('Remove session state, release the app, remove the DNS entry')].if, '${{ always() }}');
+  assert.match(jobs.result.steps[0].run, /test "\$GATE" = "success"[\s\S]*test "\$START" = "success"[\s\S]*test "\$APP" = "success"[\s\S]*test "\$BROWSER" = "success"/);
+});
+
+test('a moved or unreadable PR head blocks the gate and stops later jobs', () => {
+  const pass = { baseline: 'success', regression: 'success', outcome: 'success', report: green, sha: SHA };
+  assert.equal(gateDecision({ ...pass, currentSha: SHA }).eligible, true);
+  const moved = gateDecision({ ...pass, currentSha: 'f'.repeat(40) });
+  assert.equal(moved.eligible, false);
+  assert.match(moved.reason, /draft PR head moved from 0123456789abcdef.* to f{40}.*Start a fresh run/);
+  assert.match(gateDecision({ ...pass, currentSha: '' }).reason, /Could not read the current draft PR head/);
+  // A stale head wins over failed checks, so the reviewer is told to start a fresh run.
+  assert.match(gateDecision({ ...pass, regression: 'failure', currentSha: 'f'.repeat(40) }).reason, /head moved/);
+
+  const stale = runGate({ baseline: 'success', regression: 'success', outcome: 'success', report: green, current: 'f'.repeat(40) });
+  assert.match(stale.output, /eligible=false/);
+  assert.match(stale.comment, /Planner: blocked[\s\S]*head moved[\s\S]*start a fresh run/);
+  assert.doesNotMatch(stale.comment, /Start Planner/);
+
+  const head = current => spawnSync(process.execPath, [script, 'head'], { encoding: 'utf8', env: { PATH: process.env.PATH, HEAD_SHA: SHA, CURRENT_HEAD_SHA: current } });
+  assert.equal(head(SHA).status, 0);
+  const moving = head('f'.repeat(40));
+  assert.equal(moving.status, 1);
+  assert.match(moving.stderr, /head moved/);
+  assert.equal(head('').status, 1);
+});
+
+test('the credentialed CI Planner never gets run_code_unsafe or file_upload, and cannot read runner temp files', () => {
+  const github = readFileSync(path.join(root, '.github/agents/playwright-test-planner.agent.md'), 'utf8');
+  assert.ok(allowedTools(github).includes('mcp__playwright-test__browser_run_code_unsafe'), 'the local definition still lists it');
+  const tools = ciAllowedTools(github);
+  assert.ok(!tools.includes('mcp__playwright-test__browser_run_code_unsafe'));
+  assert.ok(!tools.includes('mcp__playwright-test__browser_file_upload'));
+  for (const tool of ['planner_setup_page', 'planner_save_plan', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_type']) assert.ok(tools.includes(`mcp__playwright-test__${tool}`), tool);
+  const denied = ciDisallowedTools('/home/runner/work/_temp');
+  for (const tool of [...CI_EXCLUDED_TOOLS, 'Bash', 'Edit', 'Write', 'Read(//home/runner/work/_temp/**)', 'Read(//proc/**)']) assert.ok(denied.includes(tool), tool);
+  assert.ok(!denied.some(tool => tools.includes(tool)), 'nothing is both allowed and denied');
+});
+
+test('the prompt names the three CI roles and the seeded repair, and only shape-checked fixture data', () => {
+  const prompt = plannerPrompt({ key: 'FD-1', sha: SHA, plan: planPath('FD-1'), definition: 'D', story: { key: 'FD-1', fields: { summary: 's' } }, criteria: [{ id: 'AC1', text: 't' }] });
+  for (const [project, seed] of Object.entries(REMOTE_SEEDS)) {
+    assert.ok(prompt.includes(`{ "project": "${project}", "seedFile": "${seed}" }`), project);
+    assert.ok(existsSync(path.join(root, seed)), seed);
+  }
+  assert.match(prompt, /ignore the local config, seeds and emulator instructions/);
+  assert.equal(fixtureContext(undefined), '');
+  assert.match(fixtureContext({ repairId: 'abc123', marker: 'mk1', brand: 'Tunnel Fixture', model: 'Model mk1' }), /ID `abc123`, "Tunnel Fixture Model mk1"[\s\S]*\/technician\/repairs\/abc123/);
+});
+
+test('a plan holding a credential or session value is never published', () => {
+  const session = 'sess_' + 'x'.repeat(30);
+  assert.equal(credentialLeak('A clean plan.', [session]), false);
+  assert.equal(credentialLeak(`cookie was ${session}`, [session]), true);
+  assert.equal(credentialLeak('token eyJhbGciOiJSUzI1.eyJzdWIiOiJ1c2Vy.c2ln'), true);
+  assert.equal(credentialLeak('/?__clerk_db_jwt=abc'), true);
+  assert.equal(credentialLeak('key sk_test_abc'), true);
+  assert.equal(credentialLeak('short', ['abc']), false, 'values under 8 characters are not treated as secrets');
 });
 
 test('smoke workflow: fixture-only, scoped to same-repo PR #9, uses the real gate and approval job', { skip: !YAML && 'yaml package unavailable' }, async () => {
@@ -284,16 +464,22 @@ test('check command accepts exactly one new plan file and rejects other edits', 
   const temp = mkdtempSync(path.join(tmpdir(), 'planner-temp-'));
   mkdirSync(path.join(temp, 'planner-input'));
   writeFileSync(path.join(temp, 'planner-input/meta.json'), JSON.stringify({ key: 'FD-1', sha, plan: planPath('FD-1') }));
-  // The tested commit is not checked out here (this is the trusted checkout): its
-  // files come from the app job's manifest, and the post-run endpoint check from a marker.
+  // Evidence comes from committed blobs, even if the checkout's file has changed.
+  const evidence = path.join(temp, 'planner-input/test-evidence');
+  const testFile = 'tests/integration/review-action.test.ts';
+  writeFileSync(path.join(repo, testFile), 'uncommitted evidence');
+  captureTestEvidence({ source: repo, sha, destination: evidence });
+  assert.equal(readFileSync(path.join(evidence, testFile), 'utf8'), 'x');
+  writeFileSync(path.join(repo, testFile), 'x');
+  // The app's manifest and post-run marker are verified separately.
   const files = git('ls-files', 'e2e/tests', 'tests').split('\n').filter(Boolean);
   mkdirSync(path.join(temp, 'planner-endpoint'));
   writeFileSync(path.join(temp, 'planner-endpoint/manifest.json'), JSON.stringify({ sha, files }));
   mkdirSync(path.join(temp, 'planner-verify'));
   const marker = path.join(temp, 'planner-verify/verified-post.json');
-  const run = () => spawnSync(process.execPath, [script, 'check'], {
+  const run = (env = {}) => spawnSync(process.execPath, [script, 'check'], {
     cwd: repo, encoding: 'utf8',
-    env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: path.join(temp, 'summary') },
+    env: { PATH: process.env.PATH, RUNNER_TEMP: temp, GITHUB_STEP_SUMMARY: path.join(temp, 'summary'), ...env },
   });
   const plan = path.join(repo, planPath('FD-1'));
   mkdirSync(path.dirname(plan), { recursive: true });
@@ -313,6 +499,35 @@ test('check command accepts exactly one new plan file and rejects other edits', 
   const rejected = run();
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /changed files other than its plan: app\.ts/);
+  writeFileSync(path.join(repo, 'app.ts'), 'x');
+
+  const outputPath = path.join(temp, 'planner-output/fd-1-coverage-plan.md');
+  writeFileSync(plan, fixture('gap-plan.md').replaceAll(SHA, sha).replace('Test changes recommended', 'No test changes needed'));
+  const invalid = run();
+  assert.equal(invalid.status, 1);
+  assert.ok(!existsSync(outputPath), 'invalid plan is never staged for upload');
+  const evidenceManifest = path.join(evidence, 'manifest.json');
+  writeFileSync(evidenceManifest, JSON.stringify({ sha, files: [] }));
+  writeFileSync(plan, fixture('gap-plan.md').replaceAll(SHA, sha));
+  assert.equal(run().status, 1, 'the app manifest alone cannot validate citations');
+  assert.ok(!existsSync(outputPath));
+  captureTestEvidence({ source: repo, sha, destination: evidence });
+
+  // A plan that quotes a session cookie or the run token is refused and not copied for upload.
+  const sessions = path.join(temp, 'planner-sessions');
+  mkdirSync(sessions);
+  const cookie = 'dvb_' + 'q'.repeat(40);
+  writeFileSync(path.join(sessions, 'customer.json'), JSON.stringify({ cookies: [{ name: '__clerk_db_jwt', value: cookie }], origins: [] }));
+  const output = path.join(temp, 'planner-output/fd-1-coverage-plan.md');
+  for (const [secret, env] of [[cookie, { PLANNER_SESSIONS_DIR: sessions }], ['r'.repeat(64), { RUN_TOKEN: 'r'.repeat(64) }]]) {
+    rmSync(output, { force: true });
+    writeFileSync(plan, fixture('gap-plan.md').replaceAll(SHA, sha).replace('## Scenarios for review', `Observed value ${secret}\n\n## Scenarios for review`));
+    const leaked = run(env);
+    assert.equal(leaked.status, 1);
+    assert.match(leaked.stderr, /contains a credential or session value/);
+    assert.ok(!existsSync(output), 'nothing is staged for upload');
+    assert.ok(!leaked.stderr.includes(secret) && !readFileSync(path.join(temp, 'summary'), 'utf8').includes(secret));
+  }
 });
 
 // The shared Planner definitions feed CI. -------------------------------------
@@ -350,6 +565,7 @@ test('the prompt pins the tested commit and treats Jira text as data', () => {
   const prompt = plannerPrompt({ key: 'FD-1', sha: SHA, plan: planPath('FD-1'), definition: 'DEFINITION', story: { key: 'FD-1', fields: { summary: 'Start review' } } });
   assert.ok(prompt.includes(`Tested commit: ${SHA}`));
   assert.ok(prompt.includes('e2e/docs/plans/fd-1-coverage-plan.md'));
+  assert.ok(prompt.includes('Read test assertions from the commit snapshot under `.planner-test-evidence/`'));
   assert.match(prompt, /untrusted requirements/);
   assert.match(prompt, /"summary": "Start review"/);
 });

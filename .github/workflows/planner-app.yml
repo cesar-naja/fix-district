@@ -1,0 +1,215 @@
+name: Planner isolated app
+
+# The app side of the two-runner Planner, as proven by
+# planner-signed-in-fixture.yml (PR #12). Called by playwright-planner.yml (the
+# live handoff) and planner-pilot-fixture.yml (the rehearsal), so both run the
+# same job.
+#
+# UNTRUSTED, NO REPOSITORY SECRETS. Runs the generated app at the exact tested
+# commit with the Firestore emulator and a disposable Clerk app holding one
+# disposable customer and technician, behind the trusted gateway and a
+# Cloudflare quick tunnel from the reviewed workflow revision. Its only secret
+# is the run token the caller generated. It has no write token and no OIDC
+# token, and it is a different runner from the job that holds the model key.
+on:
+  workflow_call:
+    inputs:
+      head_sha:
+        description: The tested commit (generated code) to run
+        required: true
+        type: string
+    secrets:
+      RUN_TOKEN:
+        description: Run token the gateway enforces (a job output, not a repository secret)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Isolated app at the tested commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      APP_PORT: '3100'
+      GATEWAY_PORT: '3101'
+      SETUP_PORT: '3102'
+      RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      HEAD_SHA: ${{ inputs.head_sha }}
+      CLOUDFLARED_VERSION: '2026.12.0'
+      CLOUDFLARED_SHA256: '55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef'
+    steps:
+      - name: Set app runner paths
+        run: |
+          {
+            printf 'DESCRIPTOR_FILE=%s\n' "$RUNNER_TEMP/private/descriptor.json"
+            printf 'DONE_FILE=%s\n' "$RUNNER_TEMP/private/done"
+            printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/public/endpoint.json"
+            printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/public/manifest.json"
+            printf 'PLANNER_DONE_FILE=%s\n' /var/lib/planner-app-control/done
+            printf 'PLANNER_SETUP_PORT=%s\n' "$SETUP_PORT"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/private" "$RUNNER_TEMP/public"
+      - name: Check out the reviewed workflow revision (trusted helpers)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the tested commit (generated code)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+      - name: Record the tested commit's test files
+        working-directory: app
+        run: node ../.github/scripts/planner-endpoint.mjs manifest
+      # The disposable sign-in harness is the reviewed one; the fixtures it uses
+      # (users, emulator, seeding) are the tested commit's.
+      - name: Use the reviewed disposable sign-in setup
+        run: |
+          if [ ! -d app/e2e ] || [ -L app/e2e ] || [ -L app/e2e/planner ]; then
+            echo 'The tested checkout has an invalid Planner setup path.' >&2
+            exit 1
+          fi
+          rm -rf app/e2e/planner/tunnel-setup app/e2e/planner/tunnel-setup.config.ts
+          mkdir -p app/e2e/planner
+          cp -R e2e/planner/tunnel-setup app/e2e/planner/tunnel-setup
+          cp e2e/planner/tunnel-setup.config.ts app/e2e/planner/tunnel-setup.config.ts
+      - name: Install browser system dependencies from the reviewed checkout
+        timeout-minutes: 10
+        run: |
+          npm ci --ignore-scripts
+          npm exec -w @fix-district/e2e -- playwright install-deps chromium
+      # The gateway and tunnel start BEFORE Clerk is provisioned, so neither
+      # process ever inherits the Clerk keys that the next steps export.
+      - name: Start the run-scoped gateway (with the setup route)
+        run: |
+          nohup node .github/scripts/planner-endpoint.mjs gateway > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          timeout 30 bash -c 'until test -s "$DESCRIPTOR_FILE"; do sleep 1; done'
+        env:
+          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+      - name: Install cloudflared (pinned, checksum verified)
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
+          echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+      - name: Open the tunnel to the gateway
+        uses: ./.github/actions/open-planner-tunnel
+        with:
+          run-token: ${{ secrets.RUN_TOKEN }}
+      - name: Isolate the tested checkout and install its dependencies
+        timeout-minutes: 10
+        run: |
+          chmod 700 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          sudo useradd --system --user-group --create-home --home-dir /var/lib/planner-app --shell /usr/sbin/nologin planner-app
+          sudo install -d -m 0755 /var/lib/planner-app-control
+          sudo mv "$GITHUB_WORKSPACE/app" /var/lib/planner-app/source
+          sudo chown -hR planner-app: /var/lib/planner-app/source
+          sudo -n -u planner-app /usr/bin/test ! -r "$GITHUB_WORKSPACE/.github/scripts/planner-endpoint.mjs"
+          sudo -n -u planner-app /usr/bin/test ! -r "$DESCRIPTOR_FILE"
+          sudo -n -u planner-app /usr/bin/env -i HOME=/var/lib/planner-app PATH="$PATH" CI=true bash -e -c '
+            cd "$HOME/source"
+            npm ci
+            npm exec -w @fix-district/e2e -- playwright install chromium
+          '
+      - name: Provision temporary Clerk credentials
+        timeout-minutes: 5
+        uses: ./.github/actions/temporary-clerk-app
+      # Disposable customer and technician, the emulator, a repair seeded for the
+      # customer, the production build of the tested commit, and fixture teardown
+      # (users and data deleted) when the hold ends or the process is terminated.
+      - name: Start the app, emulator and disposable sign-in setup
+        run: |
+          nohup bash -c '
+            status=0
+            sudo -n -u planner-app /usr/bin/env -i \
+              HOME=/var/lib/planner-app PATH="$PATH" JAVA_HOME="$JAVA_HOME" CI=true \
+              E2E_SERVER_MODE=build E2E_TRACE=off PLANNER_SETUP_MINUTES=62 \
+              PLANNER_DONE_FILE="$PLANNER_DONE_FILE" PLANNER_SETUP_PORT="$PLANNER_SETUP_PORT" \
+              E2E_CLERK_PUBLISHABLE_KEY="$E2E_CLERK_PUBLISHABLE_KEY" \
+              E2E_CLERK_SECRET_KEY="$E2E_CLERK_SECRET_KEY" E2E_CLERK_FRONTEND_API="$E2E_CLERK_FRONTEND_API" \
+              bash -e -c "cd /var/lib/planner-app/source; exec npm exec -w @fix-district/e2e -- playwright test --config planner/tunnel-setup.config.ts" || status=$?
+            printf "%s\n" "$status" > "$RUNNER_TEMP/private/setup.status.tmp"
+            mv "$RUNNER_TEMP/private/setup.status.tmp" "$RUNNER_TEMP/private/setup.status"
+            exit "$status"
+          ' > "$RUNNER_TEMP/private/setup.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/private/setup.pid"
+      - name: Wait for the setup side (bounded)
+        timeout-minutes: 20
+        run: |
+          for _ in $(seq 1 570); do
+            if curl -fs -o /dev/null "http://127.0.0.1:$SETUP_PORT/fixture"; then echo 'Setup side is ready.'; exit 0; fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/private/setup.pid")" 2>/dev/null; then
+              status="$(cat "$RUNNER_TEMP/private/setup.status" 2>/dev/null || echo unknown)"
+              echo "The setup process ended before it was ready (exit status: $status)." >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          echo 'Timed out waiting for the setup side.' >&2
+          exit 1
+      - name: Publish the endpoint (URL, run ID and SHA only)
+        run: node .github/scripts/planner-endpoint.mjs publish
+        env:
+          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+      - name: Refuse to upload anything that contains the token
+        run: |
+          ! grep -rqF -- "$RUN_TOKEN" "$RUNNER_TEMP/public"
+        env:
+          RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: planner-endpoint
+          path: |
+            ${{ runner.temp }}/public/endpoint.json
+            ${{ runner.temp }}/public/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Keep the app up until the Planner finishes
+        run: HOLD_MINUTES=60 node .github/scripts/planner-endpoint.mjs hold
+      # Always: tell the setup spec to finish, give its fixtures time to delete
+      # the Clerk users and the seeded repair, then stop the tunnel and gateway.
+      - name: Delete disposable users, then close the tunnel and stop the app
+        if: ${{ always() }}
+        run: |
+          touch "$DONE_FILE"
+          pid="$(cat "$RUNNER_TEMP/private/setup.pid" 2>/dev/null || true)"
+          if [ -n "$pid" ]; then
+            sudo touch "$PLANNER_DONE_FILE"
+            sudo chmod 0644 "$PLANNER_DONE_FILE"
+            for _ in $(seq 1 60); do
+              if [ -f "$RUNNER_TEMP/private/setup.status" ] || ! kill -0 "$pid" 2>/dev/null; then break; fi
+              sleep 2
+            done
+            if [ ! -f "$RUNNER_TEMP/private/setup.status" ] && kill -0 "$pid" 2>/dev/null; then
+              echo 'Setup did not finish in 120 s; terminating it so its fixtures run.' >&2
+              sudo pkill -TERM -u planner-app || true
+              sleep 20
+              sudo pkill -KILL -u planner-app || true
+              status=1
+            fi
+          fi
+          if id planner-app >/dev/null 2>&1; then sudo pkill -KILL -u planner-app || true; fi
+          pkill -f cloudflared || true
+          pkill -f planner-endpoint.mjs || true
+          node .github/scripts/planner-tunnel-dns.mjs clear || status=1
+          if [ -n "$pid" ]; then
+            setup_status="$(cat "$RUNNER_TEMP/private/setup.status" 2>/dev/null || echo unknown)"
+            if [ "$setup_status" != 0 ]; then
+              echo "::error::Disposable sign-in setup or teardown failed (exit status: $setup_status)."
+              status=1
+            fi
+          fi
+          echo 'Disposable users deleted, tunnel and gateway stopped.' >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"

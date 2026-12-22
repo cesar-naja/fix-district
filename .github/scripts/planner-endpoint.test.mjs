@@ -194,9 +194,3 @@ test('workflow verify: unavailable endpoint or commit mismatch fails before any 
     assert.ok(!existsSync(run.marker));
   } finally { other.stop(); }
 });
-
-test('the live tunnel step fails closed until a tunnel exists', () => {
-  const run = spawnSync(process.execPath, [path.join(here, 'planner-endpoint.mjs'), 'tunnel'], { encoding: 'utf8' });
-  assert.equal(run.status, 1);
-  assert.match(run.stderr, /No run-scoped tunnel is configured/);
-});

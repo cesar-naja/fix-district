@@ -166,14 +166,8 @@ async function gateway() {
   console.log(`Planner gateway for ${sha} listening on 127.0.0.1:${process.env.GATEWAY_PORT}.`);
 }
 
-// The repository has no tunnel between two GitHub-hosted runners (they accept
-// no inbound connections). Until an operator adds one, this fails closed.
-function tunnel() {
-  console.error('No run-scoped tunnel is configured, so the isolated app cannot be reached from the Planner job. See .github/JIRA-CLAUDE.md "Planner isolation". The live Planner stays disabled.');
-  process.exitCode = 1;
-}
-
-// App job, after a tunnel exists: publish the descriptor for the Planner job.
+// App job, after the tunnel (.github/actions/open-planner-tunnel) exports
+// PLANNER_ENDPOINT_URL: publish the descriptor for the Planner job.
 function publish() {
   const descriptor = readJson(process.env.DESCRIPTOR_FILE);
   if (!descriptor || !process.env.PLANNER_ENDPOINT_URL) throw new Error('The gateway descriptor or the tunnel URL is missing.');
@@ -219,7 +213,6 @@ async function verify() {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const command = process.argv[2];
   if (command === 'gateway') await gateway();
-  else if (command === 'tunnel') tunnel();
   else if (command === 'publish') publish();
   else if (command === 'manifest') manifest();
   else if (command === 'verify') await verify();
