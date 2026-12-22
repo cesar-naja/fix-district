@@ -10,7 +10,14 @@ import { NAV_ITEMS, SITE } from "@/lib/site";
 export function SiteHeader() {
   return (
     <header className="border-b border-line bg-paper">
-      <Container className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1 py-3">
+      {/*
+        Below `sm` the header is two rows: the logo with the account controls,
+        then the primary navigation across the full width. The right-hand group
+        is `display: contents` there, so the nav and account controls are laid
+        out by this container (the nav is ordered last and fills its own row).
+        From `sm` up the group is a flex row again, the original desktop layout.
+      */}
+      <Container className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-3 sm:gap-x-6">
         <Link
           href="/"
           aria-label={`${SITE.name}, home`}
@@ -18,15 +25,17 @@ export function SiteHeader() {
         >
           <Wordmark />
         </Link>
-        {/* On narrow screens this group drops to its own row: links left, account right. */}
-        <div className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 sm:w-auto sm:justify-end sm:gap-x-8">
-          <nav aria-label="Primary" className="-ml-2 sm:ml-0">
+        <div className="contents sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:justify-end sm:gap-x-8 sm:gap-y-1">
+          <nav
+            aria-label="Primary"
+            className="order-last -ml-2 w-full sm:order-none sm:ml-0 sm:w-auto"
+          >
             <Suspense>
               <NavLinks items={NAV_ITEMS} />
             </Suspense>
           </nav>
           {/* Reserves the control's height while Clerk resolves the session. */}
-          <div className="flex min-h-11 items-center">
+          <div className="ml-auto flex min-h-11 items-center sm:ml-0">
             <Suspense fallback={<div aria-hidden="true" className="h-11 w-11" />}>
               <Show when="signed-out">
                 <ButtonLink href="/sign-in" size="compact">
@@ -35,7 +44,7 @@ export function SiteHeader() {
               </Show>
               {/* /dashboard sends each user to the page for their role; the pages enforce access themselves. */}
               <Show when="signed-in">
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2 sm:gap-3">
                   <ButtonLink
                     href="/dashboard"
                     variant="secondary"
