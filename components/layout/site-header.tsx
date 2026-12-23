@@ -10,32 +10,26 @@ import { NAV_ITEMS, SITE } from "@/lib/site";
 export function SiteHeader() {
   return (
     <header className="border-b border-line bg-paper">
-      {/*
-        Below `sm` the header is two rows: the logo with the account controls,
-        then the primary navigation across the full width. The right-hand group
-        is `display: contents` there, so the nav and account controls are laid
-        out by this container (the nav is ordered last and fills its own row).
-        From `sm` up the group is a flex row again, the original desktop layout.
-      */}
-      <Container className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-3 sm:gap-x-6">
+      {/* On phones the navigation spans its own row below the logo and account controls. */}
+      <Container className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 py-3 max-sm:px-3 sm:flex sm:flex-wrap sm:justify-between sm:gap-x-6">
         <Link
           href="/"
           aria-label={`${SITE.name}, home`}
-          className="-ml-1 rounded-sm p-1"
+          className="-ml-1 justify-self-start rounded-sm p-1"
         >
           <Wordmark />
         </Link>
         <div className="contents sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:justify-end sm:gap-x-8 sm:gap-y-1">
           <nav
             aria-label="Primary"
-            className="order-last -ml-2 w-full sm:order-none sm:ml-0 sm:w-auto"
+            className="col-span-2 row-start-2 -ml-2 sm:ml-0"
           >
             <Suspense>
               <NavLinks items={NAV_ITEMS} />
             </Suspense>
           </nav>
           {/* Reserves the control's height while Clerk resolves the session. */}
-          <div className="ml-auto flex min-h-11 items-center sm:ml-0">
+          <div className="flex min-h-11 items-center">
             <Suspense fallback={<div aria-hidden="true" className="h-11 w-11" />}>
               <Show when="signed-out">
                 <ButtonLink href="/sign-in" size="compact">
