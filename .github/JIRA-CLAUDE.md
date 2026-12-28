@@ -219,11 +219,11 @@ The layout is the two-runner fixture that passed in PR #12
 (`planner-signed-in-fixture.yml`), shared by the live Planner and the pilot
 rehearsal through `planner-app.yml` and `.github/actions/planner-browser`.
 
-- **`app` job (`planner-app.yml`; untrusted, no repository secrets).** Checks out
+- **`app` job (`planner-app.yml`).** Checks out
   the reviewed workflow revision at the workspace root and the tested SHA in
   `app/`. Starts the trusted gateway (`.github/scripts/planner-endpoint.mjs`) and
-  a pinned Cloudflare quick tunnel to it (`.github/actions/open-planner-tunnel`,
-  with the DNS fallback) before provisioning a disposable Clerk app, so neither
+  either the assigned ngrok endpoint or a Quick Tunnel before provisioning a
+  disposable Clerk app, so neither
   inherits Clerk keys. The tested checkout moves to a separate Linux account
   before its dependencies install or its code runs. The workflow checks that
   this account cannot read the reviewed gateway source or its private run
@@ -249,8 +249,9 @@ rehearsal through `planner-app.yml` and `.github/actions/planner-browser`.
   identity); a list of test file paths at the tested SHA; the public fixture
   facts and short-lived sign-in credentials from the setup side, each checked
   against a narrow shape before use. No credentials or files flow to the app.
-- **Fail closed.** The Planner verifies the endpoint (https `*.trycloudflare.com`
-  host, this run, the tested SHA) before and after Claude. An unreachable
+- **Fail closed.** The Planner verifies the HTTPS endpoint against the exact
+  configured ngrok hostname or the Quick Tunnel host pattern, this run, and
+  the tested SHA before and after Claude. An unreachable
   endpoint, a SHA mismatch, a failed sign-in or a moved PR head stops the job
   before Claude runs. `check` publishes no plan unless the post-run
   verification passed, and none that contains the run token, the Testing Token,
@@ -268,6 +269,21 @@ rehearsal through `planner-app.yml` and `.github/actions/planner-browser`.
   publish scan and masking keep them out of the plan and the logs.
 
 ### Planner pilot (one Jira story, one draft PR)
+
+Set up a GitHub Actions repository variable and secret for the ngrok Free
+development endpoint before dispatching the pilot:
+
+1. In [ngrok Domains](https://dashboard.ngrok.com/domains), copy the assigned
+   development hostname without `https://` and save it as the repository
+   variable `PLANNER_NGROK_HOST`.
+2. In [ngrok Authtokens](https://dashboard.ngrok.com/get-started/your-authtoken),
+   get an agent authtoken and save it as the repository secret
+   `PLANNER_NGROK_AUTHTOKEN`. Only the trusted app-side connector receives it.
+3. Leave `PLAYWRIGHT_PLANNER_ENABLED` unset. The manual pilot runs the ngrok
+   agent on GitHub, disables local traffic inspection, and uses the gateway's
+   separate per-run credential. The disposable browser handles the ngrok
+   warning for its test origin. Quick Tunnel rehearsals still use their
+   existing configuration.
 
 `planner-pilot.yml` runs the Planner once, manually, for a draft PR that the
 Jira workflow already opened. It does not read `PLAYWRIGHT_PLANNER_ENABLED`

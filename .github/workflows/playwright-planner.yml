@@ -10,8 +10,8 @@ name: Playwright Planner handoff
 # Two runners, as proven by planner-signed-in-fixture.yml (PR #12):
 #   app   planner-app.yml: generated code at the tested commit, the Firestore
 #         emulator, a disposable Clerk app with a disposable customer and
-#         technician, a trusted gateway and a Cloudflare quick tunnel. No
-#         repository secrets.
+#         technician, a trusted gateway and a tunnel. Trusted steps receive
+#         the optional ngrok agent credential.
 #   plan  trusted code only, the model key, and the browser: it signs both
 #         roles in through the tunnel (separate contexts, plus a signed-out
 #         one), then runs the Planner against the endpoint.
@@ -49,6 +49,8 @@ on:
       JIRA_API_TOKEN:
         required: false
       ANTHROPIC_API_KEY:
+        required: false
+      PLANNER_NGROK_AUTHTOKEN:
         required: false
 
 permissions:
@@ -152,7 +154,7 @@ jobs:
           node .github/scripts/playwright-planner.mjs input
           # Helper copies the planning job runs, so generated code cannot swap them.
           mkdir -p "$RUNNER_TEMP/planner-input/helper"
-          cp .github/scripts/playwright-planner.mjs .github/scripts/jira-claude.mjs .github/scripts/planner-sessions.mjs .github/scripts/planner-endpoint.mjs "$RUNNER_TEMP/planner-input/helper/"
+          cp .github/scripts/playwright-planner.mjs .github/scripts/jira-claude.mjs .github/scripts/planner-sessions.mjs .github/scripts/planner-endpoint.mjs .github/scripts/planner-ngrok.mjs "$RUNNER_TEMP/planner-input/helper/"
         env:
           ISSUE_KEY: ${{ inputs.issue_key }}
           HEAD_SHA: ${{ inputs.head_sha }}
@@ -182,7 +184,7 @@ jobs:
       - id: token
         run: node -e "process.stdout.write('value=' + require('node:crypto').randomBytes(32).toString('hex') + '\n')" >> "$GITHUB_OUTPUT"
 
-  # UNTRUSTED, NO REPOSITORY SECRETS (only the run token). See planner-app.yml.
+  # The generated app runs under a separate account from the connector.
   app:
     name: Isolated app
     needs: [inputs, token]
@@ -191,8 +193,10 @@ jobs:
     uses: ./.github/workflows/planner-app.yml
     with:
       head_sha: ${{ inputs.head_sha }}
+      ngrok_host: ${{ vars.PLANNER_NGROK_HOST }}
     secrets:
       RUN_TOKEN: ${{ needs.token.outputs.token }}
+      PLANNER_NGROK_AUTHTOKEN: ${{ secrets.PLANNER_NGROK_AUTHTOKEN }}
 
   # CREDENTIALED, NO GENERATED CODE. Checks out and installs only the reviewed
   # workflow revision. The Planner instructions, MCP config, seeds and validator
@@ -232,6 +236,7 @@ jobs:
         with:
           run-token: ${{ needs.token.outputs.token }}
           github-token: ${{ github.token }}
+          ngrok-host: ${{ vars.PLANNER_NGROK_HOST }}
       - name: Confirm the PR head is still the tested commit
         run: CURRENT_HEAD_SHA="$(gh pr view "$PR" --json headRefOid --jq .headRefOid || true)" node .github/scripts/playwright-planner.mjs head
         env:

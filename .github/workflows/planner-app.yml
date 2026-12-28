@@ -5,11 +5,11 @@ name: Planner isolated app
 # live handoff) and planner-pilot-fixture.yml (the rehearsal), so both run the
 # same job.
 #
-# UNTRUSTED, NO REPOSITORY SECRETS. Runs the generated app at the exact tested
+# Runs the generated app at the exact tested
 # commit with the Firestore emulator and a disposable Clerk app holding one
 # disposable customer and technician, behind the trusted gateway and a
-# Cloudflare quick tunnel from the reviewed workflow revision. Its only secret
-# is the run token the caller generated. It has no write token and no OIDC
+# tunnel from the reviewed workflow revision. The run and optional ngrok
+# credentials stay in trusted steps. It has no write token or OIDC
 # token, and it is a different runner from the job that holds the model key.
 on:
   workflow_call:
@@ -18,10 +18,16 @@ on:
         description: The tested commit (generated code) to run
         required: true
         type: string
+      ngrok_host:
+        description: Assigned ngrok hostname. Empty selects Quick Tunnel for fixtures.
+        required: false
+        type: string
     secrets:
       RUN_TOKEN:
         description: Run token the gateway enforces (a job output, not a repository secret)
         required: true
+      PLANNER_NGROK_AUTHTOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -31,6 +37,9 @@ jobs:
     name: Isolated app at the tested commit
     runs-on: ubuntu-latest
     timeout-minutes: 100
+    concurrency:
+      group: planner-connector-${{ inputs.ngrok_host || format('{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     permissions:
       contents: read
     env:
@@ -100,13 +109,23 @@ jobs:
         env:
           RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
       - name: Install cloudflared (pinned, checksum verified)
+        if: inputs.ngrok_host == ''
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64"
           echo "${CLOUDFLARED_SHA256}  $RUNNER_TEMP/cloudflared" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/cloudflared"
       - name: Open the tunnel to the gateway
+        if: inputs.ngrok_host == ''
         uses: ./.github/actions/open-planner-tunnel
         with:
+          run-token: ${{ secrets.RUN_TOKEN }}
+      - name: Open the ngrok tunnel to the gateway
+        if: inputs.ngrok_host != ''
+        timeout-minutes: 7
+        uses: ./.github/actions/open-planner-ngrok
+        with:
+          hostname: ${{ inputs.ngrok_host }}
+          authtoken: ${{ secrets.PLANNER_NGROK_AUTHTOKEN }}
           run-token: ${{ secrets.RUN_TOKEN }}
       - name: Isolate the tested checkout and install its dependencies
         timeout-minutes: 10
@@ -201,6 +220,9 @@ jobs:
             fi
           fi
           if id planner-app >/dev/null 2>&1; then sudo pkill -KILL -u planner-app || true; fi
+          if [ -s "$RUNNER_TEMP/private/ngrok.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/private/ngrok.pid")" 2>/dev/null || true
+          fi
           pkill -f cloudflared || true
           pkill -f planner-endpoint.mjs || true
           node .github/scripts/planner-tunnel-dns.mjs clear || status=1

@@ -52,6 +52,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
+      - name: Check that the ngrok hostname is configured
+        env:
+          PLANNER_NGROK_HOST: ${{ vars.PLANNER_NGROK_HOST }}
+        run: |
+          if [ -z "$PLANNER_NGROK_HOST" ]; then
+            echo 'Set the PLANNER_NGROK_HOST repository Actions variable to your assigned ngrok hostname.' >&2
+            exit 1
+          fi
+          node .github/scripts/planner-tunnel-dns.mjs ngrok-hostname "https://$PLANNER_NGROK_HOST"
       - name: Read the draft PR and its changed files
         run: |
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'pr_number must be a positive integer.' >&2; exit 1; }
@@ -106,3 +115,4 @@ jobs:
       JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
       JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      PLANNER_NGROK_AUTHTOKEN: ${{ secrets.PLANNER_NGROK_AUTHTOKEN }}

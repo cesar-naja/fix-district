@@ -1,0 +1,82 @@
+name: Open the Planner ngrok endpoint
+description: Starts the ngrok agent and publishes the assigned endpoint after the gateway identity is verified.
+inputs:
+  hostname:
+    description: The assigned ngrok development hostname.
+    required: true
+  authtoken:
+    description: The ngrok agent credential.
+    required: true
+  run-token:
+    description: The separate gateway credential.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install ngrok from its signed package repository
+      shell: bash
+      run: |
+        curl -fsSL --retry 2 https://ngrok-agent.s3.amazonaws.com/ngrok.asc -o "$RUNNER_TEMP/ngrok.asc"
+        sudo install -d -m 0755 /etc/apt/keyrings
+        sudo install -m 0644 "$RUNNER_TEMP/ngrok.asc" /etc/apt/keyrings/planner-ngrok.asc
+        echo 'deb [signed-by=/etc/apt/keyrings/planner-ngrok.asc] https://ngrok-agent.s3.amazonaws.com bookworm main' \
+          | sudo tee /etc/apt/sources.list.d/planner-ngrok.list > /dev/null
+        sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/planner-ngrok.list -o Dir::Etc::sourceparts=-
+        sudo apt-get install -y --no-install-recommends ngrok
+    - name: Start ngrok and verify the gateway
+      id: tunnel
+      shell: bash
+      env:
+        PLANNER_NGROK_HOST: ${{ inputs.hostname }}
+        NGROK_AUTHTOKEN: ${{ inputs.authtoken }}
+        RUN_TOKEN: ${{ inputs.run-token }}
+      run: |
+        endpoint="https://$PLANNER_NGROK_HOST"
+        node .github/scripts/planner-tunnel-dns.mjs ngrok-hostname "$endpoint" > /dev/null
+        if [ -z "$NGROK_AUTHTOKEN" ]; then
+          echo 'Set the PLANNER_NGROK_AUTHTOKEN Actions secret.' >&2
+          exit 1
+        fi
+        umask 077
+        config="$RUNNER_TEMP/private/ngrok.yml"
+        printf 'version: "3"\nagent:\n  web_addr: false\n  update_check: false\n' > "$config"
+        env -u RUN_TOKEN nohup ngrok http "http://127.0.0.1:$GATEWAY_PORT" \
+          --url "$endpoint" --inspect=false --config "$config" \
+          --log stdout > "$RUNNER_TEMP/private/ngrok.log" 2>&1 &
+        pid=$!
+        printf '%s\n' "$pid" > "$RUNNER_TEMP/private/ngrok.pid"
+        deadline=$((SECONDS + 90))
+        while (( SECONDS < deadline )); do
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo 'The ngrok agent exited before the gateway could be reached.' >&2
+            exit 1
+          fi
+          if curl -fsS --connect-timeout 3 --max-time 5 \
+              -H "x-planner-token: $RUN_TOKEN" "$endpoint/__planner/identity" 2>/dev/null |
+              jq -e --arg sha "$HEAD_SHA" --arg run "$RUN_ID" \
+                '.service == "planner-endpoint" and .sha == $sha and .runId == $run' > /dev/null 2>&1; then
+            printf 'PLANNER_ENDPOINT_URL=%s\n' "$endpoint" >> "$GITHUB_ENV"
+            echo 'ngrok is serving the verified Planner gateway.'
+            exit 0
+          fi
+          sleep 2
+        done
+        echo 'ngrok did not serve the expected gateway identity within 90 seconds.' >&2
+        exit 1
+    - name: Show redacted ngrok diagnostics
+      if: failure() && steps.tunnel.outcome == 'failure'
+      shell: bash
+      env:
+        NGROK_AUTHTOKEN: ${{ inputs.authtoken }}
+        RUN_TOKEN: ${{ inputs.run-token }}
+      run: |
+        node --input-type=module <<'NODE'
+        import { existsSync, readFileSync } from 'node:fs';
+        import path from 'node:path';
+        const file = path.join(process.env.RUNNER_TEMP, 'private/ngrok.log');
+        if (existsSync(file)) {
+          const text = readFileSync(file, 'utf8').trimEnd().split(/\r?\n/).slice(-20).join('\n');
+          const secrets = [process.env.NGROK_AUTHTOKEN, process.env.RUN_TOKEN].filter(Boolean);
+          console.log(secrets.reduce((output, secret) => output.replaceAll(secret, '[redacted]'), text));
+        }
+        NODE

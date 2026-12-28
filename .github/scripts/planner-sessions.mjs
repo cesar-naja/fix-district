@@ -2,6 +2,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFile
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SETUP_PREFIX, TOKEN_COOKIE, TOKEN_HEADER } from './planner-endpoint.mjs';
+import { prepareNgrokBrowser } from './planner-ngrok.mjs';
 
 // ---------------------------------------------------------------------------
 // Browser runner: establish one disposable session per role against the REAL
@@ -130,6 +131,7 @@ export async function establishSessions({
       page.on('pageerror', error => notes.push(`pageerror: ${error.message}`));
       page.on('requestfailed', request => notes.push(`requestfailed: ${new URL(request.url()).host} ${request.failure()?.errorText ?? ''}`));
       try {
+        await prepareNgrokBrowser(context, url);
         await prepare(context, fixture);
         await page.goto('/');
         await signIn(page, ticket);
