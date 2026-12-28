@@ -51,11 +51,6 @@ runs:
     - uses: actions/setup-node@v4
       with:
         node-version: lts/*
-    - shell: bash
-      run: npm ci
-    - name: Install Playwright Chromium
-      shell: bash
-      run: timeout 300 npm exec -w @fix-district/e2e -- playwright install --with-deps chromium
     - name: Wait for the isolated app's endpoint
       shell: bash
       run: |
@@ -72,6 +67,28 @@ runs:
     - name: Resolve the published tunnel hostname
       shell: bash
       run: node .github/scripts/planner-tunnel-dns.mjs configure-artifact
+    # Download and resolve the endpoint first so cleanup can release the app if installation fails.
+    - shell: bash
+      run: npm ci
+    - name: Install Playwright Chromium
+      shell: bash
+      run: |
+        timeout 300 bash -e <<'BASH'
+        check_chromium() {
+          node --input-type=module -e '
+            import { chromium } from "playwright";
+            const browser = await chromium.launch({ timeout: 15_000 });
+            await browser.close();
+          '
+        }
+
+        npm exec -w @fix-district/e2e -- playwright install chromium
+        if ! check_chromium; then
+          echo 'Chromium did not launch. Installing its system dependencies and trying again.'
+          npm exec -w @fix-district/e2e -- playwright install-deps chromium
+          check_chromium
+        fi
+        BASH
     - name: Verify the endpoint is this run's app at the tested commit
       shell: bash
       run: node .github/scripts/planner-endpoint.mjs verify
