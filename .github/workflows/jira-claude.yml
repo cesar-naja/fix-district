@@ -219,3 +219,4 @@ jobs:
       JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
       JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      PLANNER_NGROK_AUTHTOKEN: ${{ secrets.PLANNER_NGROK_AUTHTOKEN }}

@@ -9,6 +9,7 @@ import {
   acceptanceCriteria, agentBody, allowedTools, captureTestEvidence, checkPlan, CI_EXCLUDED_TOOLS, ciAllowedTools, ciDisallowedTools, credentialLeak, fixtureContext,
   gateDecision, mcpConfig, planComment, planPath, plannerPrompt, REMOTE_SEEDS, remoteMcpConfig,
 } from './playwright-planner.mjs';
+import { ngrokHostname, prepareNgrokBrowser } from './planner-ngrok.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../..');
@@ -106,9 +107,13 @@ test('workflow wiring: approval follows the gate, and nothing runs before approv
   assert.doesNotMatch(plan, /"ref":"\$\{\{ inputs\.head_sha \}\}/);
   assert.match(plan, /"ref":"\$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(plan, /temporary-clerk-app|emulators|next (build|start)|E2E_CLERK/);
-  // ...and the generated app runs in planner-app.yml with the run token as its only secret.
+  // Only the app-side workflow receives the connector credential.
   assert.equal(jobs.app.uses, './.github/workflows/planner-app.yml');
-  assert.deepEqual(Object.keys(jobs.app.secrets), ['RUN_TOKEN']);
+  assert.deepEqual(Object.keys(jobs.app.secrets), ['RUN_TOKEN', 'PLANNER_NGROK_AUTHTOKEN']);
+  const browserSetup = jobs.plan.steps.find(step => step.uses === './.github/actions/planner-browser');
+  assert.equal(jobs.app.with.ngrok_host, '${{ vars.PLANNER_NGROK_HOST }}');
+  assert.equal(browserSetup.with['ngrok-host'], jobs.app.with.ngrok_host);
+  assert.doesNotMatch(JSON.stringify(jobs.plan), /NGROK_AUTHTOKEN/);
   assert.deepEqual(jobs.app.permissions, { contents: 'read' });
   assert.deepEqual([].concat(jobs.app.needs).sort(), ['inputs', 'token']);
   assert.ok(![].concat(jobs.plan.needs).includes('app'), 'plan runs beside the app, not after it');
@@ -140,10 +145,10 @@ test('isolated app workflow: PR #12 layout, trusted helpers, generated app, alwa
   const { jobs, on } = YAML.parse(text);
   const app = jobs.app;
   assert.deepEqual(Object.keys(on), ['workflow_call']);
-  assert.deepEqual(Object.keys(on.workflow_call.secrets), ['RUN_TOKEN']);
+  assert.deepEqual(Object.keys(on.workflow_call.secrets), ['RUN_TOKEN', 'PLANNER_NGROK_AUTHTOKEN']);
   assert.deepEqual(app.permissions, { contents: 'read' });
   const code = JSON.stringify(app);
-  assert.doesNotMatch(code.replace(/secrets\.RUN_TOKEN/g, ''), /secrets\.|ANTHROPIC|JIRA|claude-code-action|github\.token|id-token/);
+  assert.doesNotMatch(code.replace(/secrets\.(RUN_TOKEN|PLANNER_NGROK_AUTHTOKEN)/g, ''), /secrets\.|ANTHROPIC|JIRA|claude-code-action|github\.token|id-token/);
   // Trusted helpers at the workspace root, the tested commit in app/.
   const checkouts = app.steps.filter(step => step.uses?.startsWith('actions/checkout'));
   assert.deepEqual(checkouts.map(step => [step.with.ref, step.with.path]), [['${{ github.sha }}', undefined], ['${{ inputs.head_sha }}', 'app']]);
@@ -152,6 +157,16 @@ test('isolated app workflow: PR #12 layout, trusted helpers, generated app, alwa
   assert.equal(app.steps[at("Record the tested commit's test files")]['working-directory'], 'app');
   assert.ok(at('Start the run-scoped gateway') < at('Provision temporary Clerk') && at('Open the tunnel') < at('Provision temporary Clerk'));
   assert.equal(app.steps[at('Open the tunnel')].uses, './.github/actions/open-planner-tunnel');
+  const ngrokStep = app.steps[at('Open the ngrok tunnel')];
+  assert.equal(ngrokStep.uses, './.github/actions/open-planner-ngrok');
+  assert.ok(at('Open the ngrok tunnel') < at('Isolate the tested checkout'));
+  assert.match(app.concurrency.group, /inputs\.ngrok_host/);
+  assert.deepEqual(app.steps.filter(step => JSON.stringify(step).includes('secrets.PLANNER_NGROK_AUTHTOKEN')), [ngrokStep]);
+  const connector = YAML.parse(readFileSync(path.join(root, ngrokStep.uses, 'action.yml'), 'utf8'));
+  const connect = connector.runs.steps.find(step => step.id === 'tunnel');
+  assert.match(connect.run, /web_addr: false/);
+  assert.match(connect.run, /--inspect=false/);
+  assert.match(connect.run, /env -u RUN_TOKEN nohup ngrok http/);
   assert.equal(app.steps[at('Provision temporary Clerk')].uses, './.github/actions/temporary-clerk-app');
   assert.match(app.steps[at('Use the reviewed disposable sign-in setup')].run, /cp -R e2e\/planner\/tunnel-setup app\/e2e\/planner\/tunnel-setup/);
   const isolation = app.steps[at('Isolate the tested checkout')];
@@ -183,7 +198,8 @@ test('browser action: verify before sign-in, sign-in before anything else, stder
   assert.ok(at('Verify the endpoint') < at('Sign in the disposable customer'));
   assert.equal(at('Sign in the disposable customer'), names.length - 1);
   assert.match(action.runs.steps.at(-1).run, /planner-sessions\.mjs establish 2> "\$RUNNER_TEMP\/planner-sessions\.stderr"/);
-  assert.match(action.runs.steps[0].run, /PLANNER_TUNNEL_HOSTS=%s\\n' '\*\.trycloudflare\.com'/);
+  assert.match(action.runs.steps[0].run, /allowed_hosts='\*\.trycloudflare\.com'/);
+  assert.match(action.runs.steps[0].run, /planner-tunnel-dns\.mjs ngrok-hostname/);
   assert.doesNotMatch(JSON.stringify(action), /temporary-clerk-app|E2E_CLERK|CLERK_SECRET|ANTHROPIC|JIRA/);
 });
 
@@ -210,9 +226,36 @@ test('pilot workflow: manual, default branch only, both checks at the recorded h
   assert.equal(jobs.planner.with.regression_result, '${{ needs.regression.result }}');
   assert.equal(jobs.planner.with.regression_outcome, '${{ needs.regression.outputs.outcome }}');
   assert.match(jobs.planner.if, /needs\.resolve\.result == 'success'/);
-  assert.deepEqual(Object.keys(jobs.planner.secrets).sort(), ['ANTHROPIC_API_KEY', 'JIRA_API_TOKEN', 'JIRA_EMAIL']);
+  assert.deepEqual(Object.keys(jobs.planner.secrets).sort(), ['ANTHROPIC_API_KEY', 'JIRA_API_TOKEN', 'JIRA_EMAIL', 'PLANNER_NGROK_AUTHTOKEN']);
   // Secrets go only to the reusable Planner, never to the PR check or the generated-code checks.
   for (const name of ['resolve', 'baseline', 'regression']) assert.doesNotMatch(JSON.stringify(jobs[name]), /secrets\./);
+});
+
+test('ngrok uses the assigned HTTPS hostname and routes the warning header only there', async () => {
+  const host = 'fix-district-fixture.ngrok-free.dev';
+  const endpoint = 'https://' + host;
+  for (const invalid of [
+    'https://another.ngrok-free.dev', endpoint + '.example.com', endpoint + '/wrong',
+    endpoint + ':443', 'http://' + host, 'https://localhost',
+  ]) {
+    assert.throws(() => ngrokHostname(invalid, host), /configured HTTPS ngrok/);
+  }
+  assert.equal(ngrokHostname('https://fix-district.ngrok-free.app', 'fix-district.ngrok-free.app'), 'fix-district.ngrok-free.app');
+  let filter;
+  let handler;
+  const context = { route: async (matches, run) => { filter = matches; handler = run; } };
+  await prepareNgrokBrowser(context, 'https://fixture.trycloudflare.com', '');
+  assert.equal(handler, undefined);
+  await prepareNgrokBrowser(context, endpoint, host);
+  assert.ok(filter(new URL(endpoint + '/customer')));
+  assert.ok(!filter(new URL('https://fixture.clerk.accounts.dev')));
+  assert.ok(!filter(new URL(endpoint + ':8443')));
+  let headers;
+  await handler({
+    request: () => ({ allHeaders: async () => ({ accept: 'text/html' }) }),
+    continue: async options => { headers = options.headers; },
+  });
+  assert.deepEqual(headers, { accept: 'text/html', 'ngrok-skip-browser-warning': '1' });
 });
 
 test('pilot rehearsal: fixture only, real gate and approval, the live app workflow and browser action', { skip: !YAML && 'yaml package unavailable' }, () => {

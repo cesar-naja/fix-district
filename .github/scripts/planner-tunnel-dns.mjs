@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { BlockList, isIPv4 } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ngrokHostname } from './planner-ngrok.mjs';
 
 const hostsFile = '/etc/hosts';
 const nonPublic = new BlockList();
@@ -58,7 +59,8 @@ function updateHosts(args, input) {
 }
 
 async function configure(url, runId) {
-  const hostname = tunnelHostname(url);
+  const host = process.env.PLANNER_NGROK_HOST;
+  const hostname = host ? ngrokHostname(url, host) : tunnelHostname(url);
   if (systemResolves(hostname)) return;
   const marker = hostsMarker(runId);
   const addresses = await publicAddresses(hostname);
@@ -79,12 +81,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const [, , command, url] = process.argv;
   const { RUN_ID: runId, HEAD_SHA: sha, ENDPOINT_FILE: descriptorFile } = process.env;
   try {
-    if (command === 'configure') await configure(url, runId);
+    if (command === 'ngrok-hostname') console.log(ngrokHostname(url, process.env.PLANNER_NGROK_HOST));
+    else if (command === 'configure') await configure(url, runId);
     else if (command === 'configure-artifact') {
       const descriptor = JSON.parse(readFileSync(descriptorFile, 'utf8'));
       await configure(publishedTunnelUrl(descriptor, { sha, runId }), runId);
     } else if (command === 'clear') clear(runId);
-    else throw new Error('Expected configure, configure-artifact, or clear.');
+    else throw new Error('Expected ngrok-hostname, configure, configure-artifact, or clear.');
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

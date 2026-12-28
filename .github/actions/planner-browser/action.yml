@@ -18,6 +18,10 @@ inputs:
   github-token:
     description: A read-only token that can download this run's artifacts.
     required: true
+  ngrok-host:
+    description: The assigned ngrok hostname configured for the isolated app.
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -25,13 +29,20 @@ runs:
     - name: Set browser runner paths
       shell: bash
       run: |
+        allowed_hosts='*.trycloudflare.com'
+        if [ -n "$PLANNER_NGROK_HOST" ]; then
+          allowed_hosts="$(node .github/scripts/planner-tunnel-dns.mjs ngrok-hostname "https://$PLANNER_NGROK_HOST")"
+        fi
         {
           printf 'ENDPOINT_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/endpoint.json"
           printf 'MANIFEST_FILE=%s\n' "$RUNNER_TEMP/planner-endpoint/manifest.json"
           printf 'PLANNER_SESSIONS_DIR=%s\n' "$RUNNER_TEMP/planner-sessions"
           printf 'PLANNER_FIXTURE_FILE=%s\n' "$RUNNER_TEMP/planner-fixture.json"
-          printf 'PLANNER_TUNNEL_HOSTS=%s\n' '*.trycloudflare.com'
+          printf 'PLANNER_TUNNEL_HOSTS=%s\n' "$allowed_hosts"
+          printf 'PLANNER_NGROK_HOST=%s\n' "$PLANNER_NGROK_HOST"
         } >> "$GITHUB_ENV"
+      env:
+        PLANNER_NGROK_HOST: ${{ inputs.ngrok-host }}
     - name: Mask the run token
       shell: bash
       run: echo "::add-mask::$RUN_TOKEN"
