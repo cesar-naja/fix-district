@@ -189,13 +189,18 @@ test('isolated app workflow: PR #12 layout, trusted helpers, generated app, alwa
   assert.doesNotMatch(text, /tail[^\n]*setup\.log/);
 });
 
-test('browser action: verify before sign-in, sign-in before anything else, stderr kept private', { skip: !YAML && 'yaml package unavailable' }, () => {
+test('browser action: resolve before installation and verify before sign-in, with private stderr', { skip: !YAML && 'yaml package unavailable' }, () => {
   const action = YAML.parse(readFileSync(path.join(root, '.github/actions/planner-browser/action.yml'), 'utf8'));
   const names = action.runs.steps.map(step => step.name ?? step.run ?? step.uses);
   const at = fragment => names.findIndex(name => name.includes(fragment));
   assert.ok(at('Wait for the isolated app') < at('Resolve the published tunnel hostname'));
-  assert.ok(at('Resolve the published tunnel hostname') < at('Verify the endpoint'));
+  assert.ok(at('Resolve the published tunnel hostname') < at('npm ci'));
+  assert.ok(at('npm ci') < at('Install Playwright Chromium'));
+  assert.ok(at('Install Playwright Chromium') < at('Verify the endpoint'));
   assert.ok(at('Verify the endpoint') < at('Sign in the disposable customer'));
+  const install = action.runs.steps[at('Install Playwright Chromium')].run;
+  assert.match(install, /timeout 300 bash/);
+  assert.match(install, /playwright install chromium\s+if ! check_chromium; then[\s\S]*playwright install-deps chromium\s+check_chromium/);
   assert.equal(at('Sign in the disposable customer'), names.length - 1);
   assert.match(action.runs.steps.at(-1).run, /planner-sessions\.mjs establish 2> "\$RUNNER_TEMP\/planner-sessions\.stderr"/);
   assert.match(action.runs.steps[0].run, /allowed_hosts='\*\.trycloudflare\.com'/);
