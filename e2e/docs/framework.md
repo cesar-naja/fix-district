@@ -36,6 +36,7 @@ e2e/                            private npm workspace "@fix-district/e2e"
   support/global-setup.ts       once per runner session: emulator identity + cleanliness
   tests/smoke/public.spec.ts         signed-out smoke (4 tests)
   tests/smoke/roles.spec.ts            per-role smoke (5 tests)
+  tests/smoke/site-header-layout.spec.ts  header layout at phone portrait and desktop widths (9 tests)
   support/env.ts                 load + validate E2E env, refuse unsafe values
   support/safety.ts             pure guards (unit-tested in tests/unit/safety.test.ts)
   support/clerk-admin.ts        create/delete tagged disposable Clerk users
@@ -45,6 +46,7 @@ e2e/                            private npm workspace "@fix-district/e2e"
   pages/repair-form.page.ts     /customer/new interactions
   tests/repairs/                repair tests (B1-01 so far)
   pages/repair-list.ts          row lookup by marker
+  pages/site-header.ts          shared header locators
 firebase.e2e.json               (repository root) emulator: 8086 (hub 4401, logging 4501, websocket 9151)
 ```
 
