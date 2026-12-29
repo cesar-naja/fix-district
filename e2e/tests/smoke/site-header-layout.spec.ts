@@ -121,13 +121,16 @@ for (const viewport of PHONE_VIEWPORTS) {
   test.describe(`signed-out header at ${viewport.width}px portrait`, { tag: "@smoke" }, () => {
     test.use(phone(viewport));
 
-    test("keeps the sign-in control beside the logo, above the navigation", async ({ page }) => {
+    test("keeps My account beside the logo and opens sign-in", async ({ page }) => {
       const header = new SiteHeader(page);
       await page.goto("/");
       await expect(header.signIn).toBeVisible();
 
       await expectTwoRowPhoneLayout(header, [header.signIn]);
       await expectNoClippingOrHorizontalScroll(page, [header.logo, ...header.navLinks, header.signIn]);
+
+      await header.signIn.click();
+      await expect(page).toHaveURL(/\/sign-in\/?(?:[?#]|$)/);
     });
   });
 }
