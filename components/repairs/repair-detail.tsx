@@ -12,8 +12,9 @@ import {
 /**
  * View of one repair request. `statusControl`, when given, is rendered under
  * the facts (the technician's "Start review" form), and `planControl` under
- * the description (the technician's "Publish repair plan" form); otherwise it
- * is read-only. A published plan is shown to everyone who can see the request.
+ * the description and published plan (the technician's "Publish repair plan"
+ * form, or the customer's "Approve repair plan" form); otherwise it is
+ * read-only. A published plan is shown to everyone who can see the request.
  */
 export function RepairDetailView({
   repair,

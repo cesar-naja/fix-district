@@ -5,6 +5,7 @@ import type { Role } from "@/lib/auth/roles";
 import {
   INITIAL_STATUS,
   LIST_LIMIT,
+  hasPublishedPlan,
   isRepairStatus,
   isValidRepairId,
   isValidRequestKey,
@@ -116,12 +117,12 @@ function toSummary(id: string, data: FirebaseFirestore.DocumentData): RepairSumm
 }
 
 /**
- * The published plan, or null while the request is not Plan Ready. A plan is
- * only ever shown together with the Plan Ready status, so an unpublished plan
- * can never reach a screen.
+ * The published plan, or null while no plan has been published. A plan is
+ * only ever shown together with the Plan Ready or Approved status, so an
+ * unpublished plan can never reach a screen.
  */
 function toPlan(status: RepairStatus, data: FirebaseFirestore.DocumentData): RepairPlan | null {
-  if (status !== "plan_ready") return null;
+  if (!hasPublishedPlan(status)) return null;
   const plan: unknown = data.plan;
   if (typeof plan !== "object" || plan === null) throw new RepairDataError();
   const { findings, proposedRepair, publishedAt } = plan as Record<string, unknown>;
@@ -150,6 +151,16 @@ export type PublishPlanOutcome =
   | { published: true; status: "plan_ready" }
   /** The request was not In Review, so nothing was written. */
   | { published: false; status: RepairStatus };
+
+/** Outcome of approving a plan; null from approvePlan means "no such request". */
+export type ApprovePlanOutcome =
+  /** This call moved the request from Plan Ready to Approved. */
+  | { approved: true; status: "approved" }
+  /**
+   * Nothing was written: the request was not Plan Ready. `status` is the
+   * stored one, which is "approved" for a repeated approval.
+   */
+  | { approved: false; status: RepairStatus };
 
 export function createRepairStore(db: Firestore) {
   const collection = db.collection(REPAIRS_COLLECTION);
@@ -314,6 +325,35 @@ export function createRepairStore(db: Firestore) {
           },
         });
         return { published: true, status: "plan_ready" };
+      });
+    },
+
+    /**
+     * Customers only, and only the owner: approves the published plan, moving
+     * the request from Plan Ready to Approved in a transaction. Any other
+     * status (Submitted, In Review, or already Approved) is left untouched and
+     * reported back, so repeated or concurrent approvals are safe. Only
+     * `status` and `approvedAt` are written; the published plan is never
+     * touched. Returns null both when the request does not exist and when it
+     * belongs to someone else, so the two cases are indistinguishable.
+     */
+    async approvePlan(actor: Actor, id: string): Promise<ApprovePlanOutcome | null> {
+      assertActor(actor, "customer");
+      if (!isValidRepairId(id)) return null;
+
+      const ref = collection.doc(id);
+      return db.runTransaction(async (transaction): Promise<ApprovePlanOutcome | null> => {
+        const doc = await transaction.get(ref);
+        const data = doc.data();
+        if (!doc.exists || !data || data.ownerId !== actor.userId) return null;
+        // Validates the stored record, including the published plan, before writing.
+        const { status } = toDetail(doc.id, data);
+        if (status !== "plan_ready") return { approved: false, status };
+        transaction.update(ref, {
+          status: "approved" satisfies RepairStatus,
+          approvedAt: FieldValue.serverTimestamp(),
+        });
+        return { approved: true, status: "approved" };
       });
     },
   };

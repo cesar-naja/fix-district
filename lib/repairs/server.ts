@@ -160,6 +160,31 @@ export async function publishRepairPlan(
   }
 }
 
+export type ApprovePlanResult =
+  | { ok: true }
+  | { ok: false; reason: "not_found" | "not_plan_ready" | "unavailable" };
+
+/**
+ * Customers only, and only the request's owner: approves the published repair
+ * plan, moving a Plan Ready request to Approved. A request that is already
+ * Approved counts as success (nothing is written again). Technicians get a
+ * 403 and signed-out visitors are redirected before anything is read; another
+ * customer's request is reported as not_found, like a missing one.
+ */
+export async function approveRepairPlan(id: string): Promise<ApprovePlanResult> {
+  const actor = actorFrom(await requireRole("customer"));
+  try {
+    const outcome = await store().approvePlan(actor, id);
+    if (!outcome) return { ok: false, reason: "not_found" };
+    return outcome.status === "approved"
+      ? { ok: true }
+      : { ok: false, reason: "not_plan_ready" };
+  } catch (error) {
+    logFailure("approvePlan", error);
+    return { ok: false, reason: "unavailable" };
+  }
+}
+
 /** Technicians only: any request's details. */
 export async function loadRepairForTechnician(
   id: string,
