@@ -317,7 +317,7 @@ gh workflow run planner-pilot.yml --ref main -f issue_key=FD-2 -f pr_number=<dra
    passed and the PR head has not moved. Approve **Start Planner** under
    Review deployments.
 4. The Planner drafts the plan; the result is a PR comment, the run summary and
-   the `planner-plan` artifact (three days). Review it there. If the PR head
+   the `planner-plan` artifact (14 days). Review it there. If the PR head
    moves at any point, the run stops or marks the plan stale; dispatch again.
 
 The coverage rules live in both Planner definitions

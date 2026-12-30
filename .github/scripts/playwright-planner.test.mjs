@@ -129,6 +129,7 @@ test('workflow wiring: approval follows the gate, and nothing runs before approv
   assert.ok(at('Check the plan') < at('Remove session state') && at('Remove session state') < order.findIndex((_, i) => jobs.plan.steps[i].id === 'upload'));
   const upload = jobs.plan.steps.findIndex(step => step.id === 'upload');
   assert.equal(jobs.plan.steps[upload].if, '${{ success() }}');
+  assert.equal(jobs.plan.steps[upload].with['retention-days'], 14);
   assert.match(jobs.plan.steps[upload - 1].run, /playwright-planner\.mjs head/);
   assert.ok(at('Preserve Claude Code failure status') < upload);
   assert.ok(at('test evidence available read-only') < at('Draft the coverage plan'));
@@ -398,7 +399,7 @@ test('a story with gaps lists Revise and Add scenarios for human review', () => 
   assert.match(comment, /Test changes recommended\*\* for 2 criteria/);
   assert.match(comment, /Generator is run manually only after you approve/);
   assert.match(comment, /Not browser-verified/);
-  assert.match(comment, /Download plan artifact/);
+  assert.match(comment, /Download plan artifact.*expires after 14 days/);
   assert.ok(comment.includes(SHA));
 });
 

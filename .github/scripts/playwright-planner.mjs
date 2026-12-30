@@ -315,7 +315,7 @@ export function gateComment({ eligible, reason, sha, runUrl }) {
 
 export function planComment({ key, sha, currentSha, result, planJob, claude, artifactUrl, runUrl }) {
   const head = `### Playwright Planner: ${key}\n\nTested commit: \`${sha}\`${currentSha && currentSha !== sha ? `\n\n**Stale:** the PR head is now \`${currentSha}\`. Rerun the Planner before relying on this plan.` : ''}\n`;
-  const links = `\n[Workflow run and summary](${runUrl})${artifactUrl ? ` | [Download plan artifact](${artifactUrl})` : ''} (artifact expires after 3 days).\n`;
+  const links = `\n[Workflow run and summary](${runUrl})${artifactUrl ? ` | [Download plan artifact](${artifactUrl}) (expires after 14 days)` : ''}.\n`;
   if (!result) {
     return `${head}\n**No plan was produced** (Planner job: ${planJob}, Claude step: ${claude || 'not run'}). No scenario was browser-verified. Inspect the workflow logs; nothing was changed.\n${links}`;
   }

@@ -301,7 +301,7 @@ jobs:
           name: planner-plan
           path: ${{ runner.temp }}/planner-output/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
 
   # Trusted: posts the plan location, tested SHA and outcome on the draft PR.
   report:
