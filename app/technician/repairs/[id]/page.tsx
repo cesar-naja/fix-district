@@ -62,7 +62,9 @@ async function QueuedRepair({ params }: { params: Promise<{ id: string }> }) {
     in_review:
       "This request is in review. When you know what’s wrong, write what you found and the repair you propose, then publish the plan for the customer.",
     plan_ready:
-      "The repair plan is published and the customer can see it. Customer approval, estimates, and starting the repair are not available yet.",
+      "The repair plan is published and the customer can see it. The customer has not approved it yet. Estimates and starting the repair are not available yet.",
+    approved:
+      "The customer approved the published repair plan. Estimates and starting the repair are not available yet.",
   }[repair.status];
   return (
     <DashboardFrame

@@ -17,16 +17,25 @@ export const DEVICE_TYPE_LABEL: Record<DeviceType, string> = {
 /**
  * Repair statuses, in workflow order. Always assigned by the server: new
  * requests start as "submitted", a technician can move one to "in_review",
- * and publishing a repair plan moves an "in_review" request to "plan_ready".
+ * publishing a repair plan moves an "in_review" request to "plan_ready", and
+ * the owning customer approving that plan moves it to "approved".
  */
-export const REPAIR_STATUSES = ["submitted", "in_review", "plan_ready"] as const;
+export const REPAIR_STATUSES = ["submitted", "in_review", "plan_ready", "approved"] as const;
 export type RepairStatus = (typeof REPAIR_STATUSES)[number];
 export const INITIAL_STATUS: RepairStatus = "submitted";
 export const STATUS_LABEL: Record<RepairStatus, string> = {
   submitted: "Submitted",
   in_review: "In Review",
   plan_ready: "Plan Ready",
+  approved: "Approved",
 };
+
+/** Statuses at which a published repair plan exists and is shown. */
+const PLAN_STATUSES: readonly RepairStatus[] = ["plan_ready", "approved"];
+
+export function hasPublishedPlan(status: RepairStatus): boolean {
+  return PLAN_STATUSES.includes(status);
+}
 
 export function isRepairStatus(value: unknown): value is RepairStatus {
   return (REPAIR_STATUSES as readonly unknown[]).includes(value);

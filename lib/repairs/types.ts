@@ -27,7 +27,7 @@ export type RepairPlan = {
 
 export type RepairDetail = RepairSummary & {
   description: string;
-  /** Only set once the plan is published (status Plan Ready); otherwise null. */
+  /** Set once the plan is published (status Plan Ready or Approved); otherwise null. */
   plan: RepairPlan | null;
 };
 

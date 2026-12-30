@@ -18,8 +18,11 @@ What exists today:
     selects **Publish repair plan**, which saves both and the status *Plan Ready* in one transaction. The owner
     then sees the plan on their request's detail page; other customers cannot. Publishing does not authorize
     the repair.
+  - On a *Plan Ready* request the owning customer can select **Approve repair plan**, which saves the status
+    *Approved* (and an `approvedAt` server timestamp). Only the owner can approve, and only from *Plan Ready*;
+    a repeated approval leaves it *Approved*. The published plan stays visible to the owner and technicians.
 
-Not built yet: customer approval or decline of a plan, later status changes, estimates, notifications, technician assignment, payments, uploads, emails, AI features, and Clerk Organizations.
+Not built yet: declining a plan, starting repair work, later status changes, estimates, notifications, technician assignment, payments, uploads, emails, AI features, and Clerk Organizations.
 
 ## Run it
 

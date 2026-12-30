@@ -648,3 +648,167 @@ describe("publishing a repair plan (In Review → Plan Ready)", () => {
     expect((await store().getForCustomer(customerA, id))?.plan).toBeNull();
   });
 });
+
+describe("approving a repair plan (Plan Ready → Approved)", () => {
+  const plan = {
+    findings: "The display connector is loose.",
+    proposedRepair: "Reseat the display connector and secure it.",
+  };
+
+  async function planReady(owner: Actor = customerA): Promise<string> {
+    const { id } = await store().createForCustomer(owner, input, randomUUID());
+    await store().startReview(technician, id);
+    await store().publishPlan(technician, id, plan);
+    return id;
+  }
+
+  it("lets the owner approve; the owner and technician then see Approved and the plan after a reload", async () => {
+    const id = await planReady();
+    const [{ data: before }] = await rawRepairDocs();
+
+    expect(await store().approvePlan(customerA, id)).toEqual({
+      approved: true,
+      status: "approved",
+    });
+
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("approved");
+    expect(data.approvedAt).toBeInstanceOf(Timestamp);
+    // The published plan is untouched.
+    expect(data.plan).toEqual(before.plan);
+
+    // A fresh store models a reload.
+    const reloaded = createRepairStore(testDb());
+    const forOwner = await reloaded.getForCustomer(customerA, id);
+    expect(forOwner?.status).toBe("approved");
+    expect(forOwner?.plan).toMatchObject(plan);
+    const forTechnician = await reloaded.getForTechnician(technician, id);
+    expect(forTechnician?.status).toBe("approved");
+    expect(forTechnician?.plan).toMatchObject(plan);
+    expect((await reloaded.listForCustomer(customerA)).items[0].status).toBe("approved");
+    expect((await reloaded.listQueue(technician)).items[0].status).toBe("approved");
+    // The approval time is a storage field, not sent to the UI.
+    expect(Object.keys(forOwner ?? {})).not.toContain("approvedAt");
+  });
+
+  it("changes only status and approvedAt, and only of that request", async () => {
+    const target = await planReady();
+    const sibling = await planReady();
+    const before = await rawRepairDocs();
+
+    await store().approvePlan(customerA, target);
+
+    for (const doc of await rawRepairDocs()) {
+      const old = before.find((d) => d.id === doc.id)!;
+      if (doc.id === target) {
+        const { approvedAt, ...rest } = doc.data;
+        expect(approvedAt).toBeInstanceOf(Timestamp);
+        expect(rest).toEqual({ ...old.data, status: "approved" });
+      } else {
+        expect(doc.data).toEqual(old.data);
+      }
+    }
+    expect((await store().getForCustomer(customerA, sibling))?.status).toBe("plan_ready");
+  });
+
+  it("is idempotent: a repeated approval leaves it Approved with the plan intact", async () => {
+    const id = await planReady();
+    await store().approvePlan(customerA, id);
+    const [{ data: first }] = await rawRepairDocs();
+
+    expect(await store().approvePlan(customerA, id)).toEqual({
+      approved: false,
+      status: "approved",
+    });
+    const [{ data }] = await rawRepairDocs();
+    expect(data).toEqual(first);
+  });
+
+  it("approves exactly once under concurrent calls", async () => {
+    const id = await planReady();
+    const results = await Promise.all(
+      Array.from({ length: 3 }, () => store().approvePlan(customerA, id)),
+    );
+    expect(results.filter((result) => result?.approved)).toHaveLength(1);
+    expect(results.every((result) => result?.status === "approved")).toBe(true);
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("approved");
+  });
+
+  it("does not approve a Submitted or In Review request", async () => {
+    const { id: submitted } = await store().createForCustomer(customerA, input, randomUUID());
+    const { id: inReview } = await store().createForCustomer(customerA, input, randomUUID());
+    await store().startReview(technician, inReview);
+
+    expect(await store().approvePlan(customerA, submitted)).toEqual({
+      approved: false,
+      status: "submitted",
+    });
+    expect(await store().approvePlan(customerA, inReview)).toEqual({
+      approved: false,
+      status: "in_review",
+    });
+    const docs = await rawRepairDocs();
+    expect(docs.find((d) => d.id === submitted)?.data.status).toBe("submitted");
+    expect(docs.find((d) => d.id === inReview)?.data.status).toBe("in_review");
+    expect(docs.every((d) => d.data.approvedAt === undefined)).toBe(true);
+  });
+
+  it("treats another customer's request like a missing one and changes nothing", async () => {
+    const id = await planReady(customerA);
+    const before = await rawRepairDocs();
+    expect(await store().approvePlan(customerB, id)).toBeNull();
+    expect(await rawRepairDocs()).toEqual(before);
+  });
+
+  it("rejects technicians and fake actors, changing nothing", async () => {
+    const id = await planReady();
+    const before = await rawRepairDocs();
+    const actors: Actor[] = [
+      technician,
+      { userId: "", role: "customer" },
+      { userId: customerA.userId, role: "admin" as never },
+    ];
+    for (const actor of actors) {
+      await expect(store().approvePlan(actor, id)).rejects.toBeInstanceOf(RepairAccessError);
+    }
+    expect(await rawRepairDocs()).toEqual(before);
+  });
+
+  it("returns null for unknown or malformed IDs without creating anything", async () => {
+    for (const bad of ["f".repeat(40), "", "../x", "A".repeat(40)]) {
+      expect(await store().approvePlan(customerA, bad)).toBeNull();
+    }
+    expect(await rawRepairDocs()).toHaveLength(0);
+  });
+
+  it("refuses to approve a Plan Ready record without a valid plan", async () => {
+    const id = "c".repeat(40);
+    await testDb().collection(REPAIRS_COLLECTION).doc(id).set({
+      ownerId: customerA.userId,
+      deviceType: "phone",
+      brand: "B",
+      model: "M",
+      description: "a Plan Ready record whose plan is missing",
+      status: "plan_ready",
+      createdAt: Timestamp.now(),
+    });
+    await expect(store().approvePlan(customerA, id)).rejects.toThrow();
+    const [{ data }] = await rawRepairDocs();
+    expect(data.status).toBe("plan_ready");
+  });
+
+  it("treats an Approved record without a valid plan as malformed", async () => {
+    const id = "b".repeat(40);
+    await testDb().collection(REPAIRS_COLLECTION).doc(id).set({
+      ownerId: customerA.userId,
+      deviceType: "phone",
+      brand: "B",
+      model: "M",
+      description: "an Approved record whose plan is missing",
+      status: "approved",
+      createdAt: Timestamp.now(),
+    });
+    await expect(store().getForCustomer(customerA, id)).rejects.toThrow();
+  });
+});

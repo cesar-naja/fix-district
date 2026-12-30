@@ -7,11 +7,13 @@ import {
   ErrorState,
   PanelSection,
 } from "@/components/dashboard/dashboard-frame";
+import { ApprovePlanForm } from "@/components/repairs/approve-plan-form";
 import { deviceName, referenceCode } from "@/components/repairs/format";
 import { RepairDetailView } from "@/components/repairs/repair-detail";
 import { ButtonLink } from "@/components/ui/button-link";
 import { requireRole } from "@/lib/auth/access";
 import { loadMyRepair } from "@/lib/repairs/server";
+import { approvePlan } from "./actions";
 
 export const metadata: Metadata = {
   title: "Repair request",
@@ -52,18 +54,32 @@ async function MyRepair({ params }: { params: Promise<{ id: string }> }) {
   if (!result.data) notFound();
 
   const repair = result.data;
+  // Shown only to the owner (loadMyRepair returns nothing for anyone else)
+  // and only while the saved status is Plan Ready. The action re-checks both.
+  const canApprove = repair.status === "plan_ready";
+  const intro = {
+    submitted: "This is the request you submitted. A technician can see it.",
+    in_review: "This is the request you submitted. A technician can see it.",
+    plan_ready:
+      "The technician has published what they found and the repair they recommend. Review the plan and approve it if you accept the proposed repair. No repair work has been started.",
+    approved:
+      "You approved the repair plan, and the technician can see your approval. Repair work has not started yet.",
+  }[repair.status];
   return (
     <DashboardFrame
       eyebrow={`Repair request · Ref ${referenceCode(repair.id)}`}
       title={deviceName(repair)}
-      intro={
-        repair.plan
-          ? "The technician has published what they found and the repair they recommend. No repair work has been authorized or started."
-          : "This is the request you submitted. A technician can see it."
-      }
+      intro={intro}
     >
       <PanelSection id="repair-details" heading="Request details" actions={back}>
-        <RepairDetailView repair={repair} />
+        <RepairDetailView
+          repair={repair}
+          planControl={
+            canApprove ? (
+              <ApprovePlanForm repairId={repair.id} action={approvePlan} />
+            ) : null
+          }
+        />
       </PanelSection>
     </DashboardFrame>
   );

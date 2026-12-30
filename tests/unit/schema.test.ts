@@ -3,6 +3,7 @@ import {
   LIMITS,
   PLAN_LIMITS,
   STATUS_LABEL,
+  hasPublishedPlan,
   isRepairStatus,
   isValidRepairId,
   isValidRequestKey,
@@ -11,18 +12,27 @@ import {
 } from "@/lib/repairs/schema";
 
 describe("repair statuses", () => {
-  it("knows Submitted, In Review, and Plan Ready, and nothing else", () => {
+  it("knows Submitted, In Review, Plan Ready, and Approved, and nothing else", () => {
     expect(STATUS_LABEL).toEqual({
       submitted: "Submitted",
       in_review: "In Review",
       plan_ready: "Plan Ready",
+      approved: "Approved",
     });
     expect(isRepairStatus("submitted")).toBe(true);
     expect(isRepairStatus("in_review")).toBe(true);
     expect(isRepairStatus("plan_ready")).toBe(true);
-    for (const value of ["In Review", "Plan Ready", "completed", "", undefined, null, 1]) {
+    expect(isRepairStatus("approved")).toBe(true);
+    for (const value of ["In Review", "Plan Ready", "Approved", "completed", "", undefined, null, 1]) {
       expect(isRepairStatus(value)).toBe(false);
     }
+  });
+
+  it("has a published plan only at Plan Ready and Approved", () => {
+    expect(hasPublishedPlan("submitted")).toBe(false);
+    expect(hasPublishedPlan("in_review")).toBe(false);
+    expect(hasPublishedPlan("plan_ready")).toBe(true);
+    expect(hasPublishedPlan("approved")).toBe(true);
   });
 });
 
